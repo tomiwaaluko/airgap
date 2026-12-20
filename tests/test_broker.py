@@ -885,6 +885,192 @@ async def _press_through_audit_stall() -> None:
     assert len(_wire_closes(port)) == 1
 
 
+_BOOT_LINE = b'{"ev":"boot","fw":"1.0.0","t":12}\n'
+
+
+async def _armed_on_the_wire(
+    harness: Harness, port: WirePort, client: AsyncClient
+) -> tuple[asyncio.Task[Any], str]:
+    await _startup(harness)
+    victim = asyncio.create_task(_post_approval(client, harness.agent))
+    await _wait_for(lambda: _arm_written(port))
+    victim_id = harness.broker.armed_id
+    assert victim_id is not None
+    return victim, victim_id
+
+
+async def _press_through_a_62_s_stall(
+    harness: Harness, port: WirePort, victim_id: str, lines: AsyncIterator[bytes]
+) -> int:
+    """Five ticks the host loop handles, then a stall from 31 s before a press.
+
+    The device goes on ticking into the port until the press. Returns the
+    press's device time; the stall's last 31 s are the caller's to script.
+    """
+    device_t = 100
+    for _ in range(5):
+        device_t += 1000
+        port.send(tick_line(device_t, armed=True))
+        harness.clock.advance(1.0)
+        await harness.broker.pump()
+        await harness.broker.feed_line(await anext(lines))
+    for _ in range(31):
+        device_t += 1000
+        harness.clock.advance(1.0)
+        port.send(tick_line(device_t, armed=True))
+    port.send(_button_line("approve", victim_id, t=device_t + 50))
+    return device_t + 50
+
+
+@pytest.mark.parametrize("relay_gated", [True, False])
+def test_a_stale_press_whose_later_ticks_are_from_a_restart_never_approves(
+    relay_gated: bool,
+) -> None:
+    _run(_stale_press_then_restart(relay_gated))
+
+
+async def _stale_press_then_restart(relay_gated: bool) -> None:
+    """The device restarted 1 s after the press, inside a 62 s loop stall.
+
+    The drain reaches the press before the boot line, so device_reset cannot
+    answer it first. The press must be refused on its own; the boot line
+    then denies the request.
+    """
+    port = WirePort()
+    transport = wired(port)
+    harness = _harness(
+        transport=transport,
+        policies=(_rule(PolicyAction.ESCALATE, relay_gated=relay_gated),),
+    )
+    async with _client(harness) as client:
+        victim, victim_id = await _armed_on_the_wire(harness, port, client)
+        lines = transport.read_lines()
+        press_t = await _press_through_a_62_s_stall(harness, port, victim_id, lines)
+        harness.clock.advance(1.0)
+        port.send(tick_line(press_t + 950, armed=True))
+        port.send(_BOOT_LINE)
+        for second in range(1, 31):
+            harness.clock.advance(1.0)
+            port.send(tick_line(12 + second * 1000))
+
+        for _ in range(32):
+            await harness.broker.feed_line(await anext(lines))
+        await asyncio.sleep(0)
+
+        assert not victim.done()
+        assert _wire_closes(port) == []
+        assert _resolved_for(harness, victim_id) == []
+
+        for _ in range(2):
+            await harness.broker.feed_line(await anext(lines))
+        body = (await victim).json()
+
+    assert body["verdict"] == Verdict.DENIED
+    assert body["decided_by"] == DecidedBy.SYSTEM
+    assert body["reason"] == "device_reset"
+    assert _wire_closes(port) == []
+
+
+@pytest.mark.parametrize("relay_gated", [True, False])
+def test_a_stale_press_from_a_device_silent_after_it_releases_link_lost(
+    relay_gated: bool,
+) -> None:
+    _run(_stale_press_then_silence(relay_gated))
+
+
+async def _stale_press_then_silence(relay_gated: bool) -> None:
+    """The device stopped ticking at the press, inside a 62 s loop stall.
+
+    No tick behind the press can date it, and the newest tick before it was
+    first seen when the loop resumed. The press is refused, and the silence
+    still ends in link_lost.
+    """
+    port = WirePort()
+    transport = wired(port)
+    harness = _harness(
+        transport=transport,
+        policies=(_rule(PolicyAction.ESCALATE, relay_gated=relay_gated),),
+    )
+    async with _client(harness) as client:
+        victim, victim_id = await _armed_on_the_wire(harness, port, client)
+        lines = transport.read_lines()
+        await _press_through_a_62_s_stall(harness, port, victim_id, lines)
+        harness.clock.advance(31.0)
+
+        for _ in range(32):
+            await harness.broker.feed_line(await anext(lines))
+        await asyncio.sleep(0)
+
+        assert not victim.done()
+        assert _wire_closes(port) == []
+        assert _resolved_for(harness, victim_id) == []
+
+        harness.clock.advance(3.001)
+        await harness.broker.pump()
+        body = (await victim).json()
+
+    assert body["verdict"] == Verdict.LINK_LOST
+    assert body["decided_by"] == DecidedBy.SYSTEM
+    assert _wire_closes(port) == []
+
+
+@pytest.mark.parametrize("since_press_s", [40, 65, 70])
+def test_a_press_behind_a_lagging_drain_never_approves_once_sightings_are_evicted(
+    since_press_s: int,
+) -> None:
+    _run(_lagging_drain_then_restart(since_press_s))
+
+
+async def _lagging_drain_then_restart(since_press_s: int) -> None:
+    """The watchdog ran every second while the drain stayed behind the press.
+
+    The device restarted 2 s after the press and ticked on its new clock
+    until the press's own boot was gone from the kept sightings. The press
+    is refused when the drain reaches it, and the boot line then denies.
+    """
+    port = WirePort()
+    transport = wired(port)
+    harness = _harness(
+        transport=transport,
+        policies=(_rule(PolicyAction.ESCALATE, relay_gated=True),),
+    )
+    async with _client(harness) as client:
+        victim, victim_id = await _armed_on_the_wire(harness, port, client)
+        lines = transport.read_lines()
+        device_t = 1_000_100
+        for second in range(4):
+            if second == 2:
+                port.send(_button_line("approve", victim_id, t=device_t + 50))
+            device_t += 1000
+            port.send(tick_line(device_t, armed=True))
+            harness.clock.advance(1.0)
+            await harness.broker.pump()
+        port.send(_BOOT_LINE)
+        for second in range(1, since_press_s - 1):
+            port.send(tick_line(12 + second * 1000))
+            harness.clock.advance(1.0)
+            await harness.broker.pump()
+        assert harness.supervisor.healthy is True
+        assert not victim.done()
+
+        for _ in range(3):
+            await harness.broker.feed_line(await anext(lines))
+        await asyncio.sleep(0)
+
+        assert not victim.done()
+        assert _wire_closes(port) == []
+        assert _resolved_for(harness, victim_id) == []
+
+        for _ in range(3):
+            await harness.broker.feed_line(await anext(lines))
+        body = (await victim).json()
+
+    assert body["verdict"] == Verdict.DENIED
+    assert body["decided_by"] == DecidedBy.SYSTEM
+    assert body["reason"] == "device_reset"
+    assert _wire_closes(port) == []
+
+
 def test_startup_marks_pending_link_lost() -> None:
     _run(_startup_recovery())
 
