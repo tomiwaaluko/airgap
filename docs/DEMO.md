@@ -66,6 +66,13 @@ default), one `relay_gated` row that is **not** `auto_approve`, and enough
 `requests` / Warden / audit history that `search_decision_history` for
 `db.drop_table` returns prior decisions.
 
+The seeded history contains no `decided_by=human` rows and no `armed`,
+`button`, or relay audit events. Only the Supervisor writes a human verdict,
+after a real press, so the seed writes only verdicts the host makes on its
+own (policy denials, expiry, link loss, device reset). Every seeded audit
+payload carries `"synthetic": true`, and every seeded reason starts with
+`seed_demo synthetic history:`.
+
 ```text
 uv run python scripts/seed_demo.py
 ```
@@ -262,15 +269,19 @@ cd web
 npm install
 ```
 
-POSIX: `export AIRGAP_BROKER_URL=http://127.0.0.1:8741` and
-`export AIRGAP_UI_TOKEN=...` then `npm run dev`.
+POSIX: `export AIRGAP_BROKER_URL=http://127.0.0.1:8741`,
+`export AIRGAP_UI_TOKEN=...` and `export AIRGAP_DASHBOARD_SECRET=...` then
+`npm run dev`.
 
-PowerShell: `$env:AIRGAP_BROKER_URL = "http://127.0.0.1:8741"` and
-`$env:AIRGAP_UI_TOKEN = "..."` then `npm run dev`.
+PowerShell: `$env:AIRGAP_BROKER_URL = "http://127.0.0.1:8741"`,
+`$env:AIRGAP_UI_TOKEN = "..."` and `$env:AIRGAP_DASHBOARD_SECRET = "..."`
+then `npm run dev`.
 
 Binds `127.0.0.1:3000`. Holds the `ui` token on the server. **No approve
 control.** Do not look for one. Policy edits are the only write, and they
-cannot mint `decided_by=human`.
+cannot mint `decided_by=human`. A policy edit needs an operator sign-in with
+`AIRGAP_DASHBOARD_SECRET` (16+ characters) from the dashboard's own origin;
+without that secret set, the dashboard refuses every policy write.
 
 ## 11. Sixty-second narrative
 

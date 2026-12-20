@@ -2,6 +2,7 @@
 
 import { useState, type ReactElement } from "react";
 
+import { CSRF_COOKIE, CSRF_HEADER, readCookie } from "@/lib/operator-shared";
 import { isWidening, WIDEN_WARNING } from "@/lib/policy";
 import type { PolicyRow } from "@/lib/types";
 
@@ -18,12 +19,81 @@ export function WidenWarning({ visible }: { visible: boolean }): ReactElement | 
   );
 }
 
-export function PolicyEditor({ rows }: { rows: PolicyRow[] }): ReactElement {
+function OperatorSignIn({
+  signedIn,
+  onChange,
+}: {
+  signedIn: boolean;
+  onChange: (signedIn: boolean, message: string) => void;
+}): ReactElement {
+  const [secret, setSecret] = useState("");
+
+  if (signedIn) {
+    return (
+      <form
+        className="policy-card"
+        onSubmit={(event) => {
+          event.preventDefault();
+          void fetch("/api/session", { method: "DELETE" }).then(() =>
+            onChange(false, "Signed out."),
+          );
+        }}
+      >
+        <p className="who">Signed in as operator for policy edits.</p>
+        <button type="submit">Sign out</button>
+      </form>
+    );
+  }
+  return (
+    <form
+      className="policy-card"
+      onSubmit={(event) => {
+        event.preventDefault();
+        void fetch("/api/session", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ secret }),
+        }).then((response) => {
+          setSecret("");
+          onChange(
+            response.ok,
+            response.ok ? "Signed in." : `Sign-in failed (${response.status})`,
+          );
+        });
+      }}
+    >
+      <h2>operator sign-in</h2>
+      <p className="note">
+        Policy edits need the operator secret. The broker token stays on the
+        server.
+      </p>
+      <label>
+        operator secret
+        <input
+          type="password"
+          autoComplete="current-password"
+          value={secret}
+          onChange={(event) => setSecret(event.target.value)}
+        />
+      </label>
+      <button type="submit">Sign in</button>
+    </form>
+  );
+}
+
+export function PolicyEditor({
+  rows,
+  authenticated = false,
+}: {
+  rows: PolicyRow[];
+  authenticated?: boolean;
+}): ReactElement {
   const [drafts, setDrafts] = useState<PolicyRow[]>(rows);
   const [saved, setSaved] = useState<PolicyRow[]>(rows);
   const [createPattern, setCreatePattern] = useState("");
   const [message, setMessage] = useState("");
   const [confirmed, setConfirmed] = useState<Record<string, boolean>>({});
+  const [signedIn, setSignedIn] = useState(authenticated);
 
   async function save(row: PolicyRow, original: PolicyRow | undefined): Promise<void> {
     const widening = isWidening(original?.action ?? "", row.action);
@@ -34,7 +104,10 @@ export function PolicyEditor({ rows }: { rows: PolicyRow[] }): ReactElement {
     setMessage("");
     const response = await fetch("/api/policies", {
       method: "PUT",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        [CSRF_HEADER]: readCookie(document.cookie, CSRF_COOKIE),
+      },
       body: JSON.stringify({
         tool_pattern: row.tool_pattern,
         action: row.action,
@@ -45,6 +118,9 @@ export function PolicyEditor({ rows }: { rows: PolicyRow[] }): ReactElement {
       }),
     });
     if (!response.ok) {
+      if (response.status === 401) {
+        setSignedIn(false);
+      }
       setMessage(`Save failed (${response.status})`);
       return;
     }
@@ -57,6 +133,13 @@ export function PolicyEditor({ rows }: { rows: PolicyRow[] }): ReactElement {
 
   return (
     <div className="policy-page">
+      <OperatorSignIn
+        signedIn={signedIn}
+        onChange={(next, text) => {
+          setSignedIn(next);
+          setMessage(text);
+        }}
+      />
       <p className="note">
         Edits persist <code>updated_by</code> on the policy row. Frozen audit
         vocabulary has no policy-edit event — the editor is the record of who

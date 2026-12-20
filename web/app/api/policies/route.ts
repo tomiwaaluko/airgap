@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 
 import { getPolicies, putPolicy } from "@/lib/broker";
+import { checkOperatorWrite } from "@/lib/operator";
 import { isWidening } from "@/lib/policy";
 
 export const dynamic = "force-dynamic";
@@ -31,6 +32,13 @@ type PutBody = {
 };
 
 export async function PUT(request: Request): Promise<NextResponse> {
+  const operator = checkOperatorWrite(request);
+  if (!operator.ok) {
+    return NextResponse.json(
+      { error: operator.error },
+      { status: operator.status, headers: { "Cache-Control": "no-store" } },
+    );
+  }
   let body: PutBody;
   try {
     body = (await request.json()) as PutBody;
