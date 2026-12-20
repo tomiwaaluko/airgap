@@ -57,7 +57,7 @@ _LCD_WIDTH = 16
 _INTERLOCK_WINDOW_S = 30.0
 _INTERLOCK_WINDOW_MS = 30_000
 _TICK_ARRIVALS_KEPT = 64
-_TICK_PERIOD_S = 1.0
+_LINE_TRANSIT_S = 0.1
 _DEVICE_CLOCK_DRIFT = 0.01
 _RENEW_INTERVAL_S = 3.0
 _DEFAULT_DWELL_S = 60
@@ -121,6 +121,7 @@ class Supervisor:
         self._approve_seq = 0
         self._approve_host_at: float | None = None
         self._approve_ticks_read = 0
+        self._approve_prev_tick_t: int | None = None
         self._approve_consumed = False
         self._human_resolved = False
         self._renewing = False
@@ -180,6 +181,7 @@ class Supervisor:
         self._approve_seq = 0
         self._approve_host_at = None
         self._approve_ticks_read = 0
+        self._approve_prev_tick_t = None
         self._approve_consumed = False
         self._human_resolved = False
         self._renewing = False
@@ -286,11 +288,14 @@ class Supervisor:
         consumed here.
 
         The newest tick is also kept with the moment it was seen and the
-        moment of the look before, when it had not yet arrived. It was sent
-        between the two, which pairs the clocks for condition 5. A press is
-        judged only after a look here, and an acked arm looks too, so the
-        first tick after arming is bracketed before the watchdog's next turn.
+        moment of the look before, when it had not yet arrived, so it was sent
+        after that look, give or take one line's transit. A look's moment is
+        read before the port is: a tick it missed arrived after the port was
+        read, not merely after the look returned. A press is judged only after
+        a look here, and an acked arm looks too, so the first tick after
+        arming is bracketed before the watchdog's next turn.
         """
+        looked = self._clock()
         arrived = self._transport.poll_ticks()
         now = self._clock()
         if arrived > self._ticks_arrived:
@@ -301,7 +306,7 @@ class Supervisor:
                     _Sighting(newest, arrived, now, self._last_look)
                 )
         self._ticks_arrived = arrived
-        self._last_look = now
+        self._last_look = looked
 
     def _forget_arrivals_on_reset(self, device_t: int) -> None:
         """A tick read with an older t than the one before it means a restart.
@@ -602,6 +607,7 @@ class Supervisor:
         self._approve_seq = self._seq
         self._approve_host_at = self._clock()
         self._approve_ticks_read = self._ticks_read
+        self._approve_prev_tick_t = self._last_tick_device_t
         failed = self._interlock_failure()
         if failed is not None:
             _log.warning("interlock rejected button: condition %s failed", failed)
@@ -703,31 +709,26 @@ class Supervisor:
         return None
 
     def _press_fresh(self, press_t: int) -> bool:
-        """Condition 5 passes only on evidence that the press is under 30 s.
+        """Condition 5 passes only when host time shows the press under 30 s.
 
         When a press is handled says nothing about when it was sent: it may
         have waited in the queue, or in the port while the loop stalled, with
-        newer ticks behind it (R-1). Device time does, through sightings.
+        newer ticks behind it (R-1). Wire order and host time do. A tick read
+        before the press was sent before it, and after the look before that
+        tick's sighting, less one line's transit, which a healthy link keeps
+        inside the 100 ms the device has to ack a command (spec/01). A press
+        carrying R was sent after `arm` R was first written. Either makes the
+        press younger than the time since, so the least of those must be under
+        30 s. Evicted, missing or stall-wide evidence leaves no such bound,
+        and the press is refused.
 
-        A sighted tick was sent no later than it was seen, so each sighting
-        gives an age the press has at least. One reaching 30 s refuses it,
-        whichever side of the press it is on. Within one window before the
-        press drift is a fraction of a second and is not allowed for; from
-        further back a sighting still refuses once it is.
-
-        No missing tick says the press is fresh, so a pass also needs a bound
-        from the other side. A sighted tick was sent after the look before it.
-        If it was read before the press, the device sent the press at least
-        `press_t - tick_t` device ms after it, later still if it restarted in
-        between, so the press is at most `now - looked_at` less that, drift
-        allowed. A tick read after the press bounds nothing this way: after a
-        restart its clock makes the press look younger than it is. Evicted,
-        cross-boot or stall-wide sightings leave no bound, and the press is
-        refused. No press can carry R before `arm` R was first sent, which
-        bounds a press judged soon after arming.
-
-        A look places a tick only between itself and the look before, so that
-        bound gets one tick period of slack; the least age still decides.
+        Device time stays out of that bound; DESIGN F11 makes it diagnostic.
+        Subtracting it let a device clock faster than the drift allowed for,
+        or a frame that decodes with an inflated `t`, make a press a minute
+        old look seconds old, and the old tick period of slack let one 30.9 s
+        old through. Device time may still refuse: each sighting gives an age
+        the press has at least, and a `t` the ticks before it rule out is not
+        evidence about this press at all.
         """
         now = self._clock()
         if any(
@@ -735,18 +736,41 @@ class Supervisor:
             for sighting in self._tick_arrivals
         ):
             return False
-        if self._arm_sent_at is not None and (
-            now - self._arm_sent_at < _INTERLOCK_WINDOW_S
-        ):
-            return True
-        return any(
-            (now - sighting.looked_at)
-            - (press_t - sighting.tick_t) * (1 - _DEVICE_CLOCK_DRIFT) / 1000
-            < _INTERLOCK_WINDOW_S + _TICK_PERIOD_S
+        before = [
+            (sighting.tick_t, sighting.looked_at)
             for sighting in self._tick_arrivals
             if sighting.looked_at is not None
             and sighting.position <= self._approve_ticks_read
-        )
+        ]
+        if not self._press_t_consistent(press_t, now, before[-1] if before else None):
+            return False
+        bounds = [now - looked_at + _LINE_TRANSIT_S for _, looked_at in before]
+        if self._arm_sent_at is not None:
+            bounds.append(now - self._arm_sent_at)
+        return bool(bounds) and min(bounds) < _INTERLOCK_WINDOW_S
+
+    def _press_t_consistent(
+        self, press_t: int, now: float, newest: tuple[int, float] | None
+    ) -> bool:
+        """A `t` the ticks before the press rule out is a corrupted frame (F4).
+
+        The firmware stamps a loop's frames from one `millis()` and reads the
+        buttons before it ticks, so a press is never stamped before the tick
+        read ahead of it on the same boot, and a press carrying R cannot
+        follow a restart without a new arm. Nor can the device have counted
+        more time since the newest tick sighted before the press than the host
+        has since the look before that sighting, drift and transit allowed.
+        """
+        if (
+            self._approve_prev_tick_t is not None
+            and press_t < self._approve_prev_tick_t
+        ):
+            return False
+        if newest is None:
+            return True
+        tick_t, looked_at = newest
+        elapsed_s = now - looked_at + _LINE_TRANSIT_S
+        return press_t - tick_t < elapsed_s * 1000 * (1 + _DEVICE_CLOCK_DRIFT)
 
     @staticmethod
     def _least_age_s(sighting: _Sighting, press_t: int, now: float) -> float:

@@ -890,12 +890,25 @@ def test_condition_5_rejects_a_press_handled_31_s_late_behind_unread_ticks() -> 
 
 @pytest.mark.parametrize(
     ("late_s", "honoured"),
-    [(0.0, True), (5.0, True), (29.999, True), (30.0, False), (120.0, False)],
+    [
+        (0.0, True),
+        (5.0, True),
+        (28.5, True),
+        (29.5, False),
+        (30.0, False),
+        (120.0, False),
+    ],
 )
 def test_condition_5_bounds_how_late_a_press_may_be_handled(
     late_s: float, honoured: bool
 ) -> None:
-    """Ordinary drain lag is not a denial; 30 s since the press is."""
+    """Ordinary drain lag is not a denial; 30 s since the press is.
+
+    The tick before the press was first seen a second after the look before
+    it, so the host can only show the press is younger than `1 + late_s`.
+    A press that may be 30 s old is refused, so that second of the window
+    goes unhonoured: 29.5 s late fails closed.
+    """
 
     async def scenario() -> None:
         rig = _WireRig()
@@ -1350,3 +1363,281 @@ def test_a_resent_arm_does_not_make_an_older_press_look_fresh() -> None:
 
     assert resolves == []
     assert _closes(transport) == []
+
+
+class _PacedRig(_WireRig):
+    """The device ticks on each whole host second; the host looks on its own beat.
+
+    Host time is kept in whole milliseconds so the two beats never drift, and
+    a frame the device sends at host time `h` ms carries `t = 100 + h`: the
+    clocks agree. A look that lands on a tick's millisecond goes first, so the
+    tick it next sights was sent the instant after the look before. That is
+    where a bound taken from that look is tightest, and where the newest tick
+    behind a press is seen latest.
+    """
+
+    def __init__(self, *, look_every_ms: int) -> None:
+        super().__init__()
+        self.now_ms = 0
+        self._look_every_ms = look_every_ms
+
+    async def run_to(
+        self,
+        until_ms: int,
+        *,
+        drain: bool,
+        looks: bool = True,
+        ticks: bool = True,
+    ) -> None:
+        """Ticks nothing drains stay in the port, behind whatever came before."""
+        while True:
+            look = self._next_look_after(self.now_ms) if looks else until_ms + 1
+            tick = (self.now_ms // 1000 + 1) * 1000 if ticks else until_ms + 1
+            step = min(look, tick)
+            if step > until_ms:
+                break
+            self._at(step)
+            if step == look:
+                await self.supervisor.check_watchdog()
+            if step == tick:
+                self.device_t = 100 + step
+                self.send(tick_line(self.device_t, armed=True))
+                if drain:
+                    await self.drain_rest()
+        self._at(until_ms)
+
+    def press_now(self) -> bytes:
+        return self.send(_press_line(100 + self.now_ms))
+
+    def _next_look_after(self, ms: int) -> int:
+        return (ms // self._look_every_ms + 1) * self._look_every_ms
+
+    def _at(self, ms: int) -> None:
+        self.now_ms = ms
+        self.clock.t = ms / 1000
+
+
+def _refused(rig: _WireRig) -> None:
+    assert rig.resolves == []
+    assert rig.closes() == []
+    assert rig.recorded(AuditEvent.BUTTON) == []
+    assert rig.recorded(AuditEvent.RESOLVED) == []
+
+
+_PRESS_AT_MS = 40_050
+
+
+@pytest.mark.parametrize("age_ms", [30_000, 30_500, 30_900])
+def test_condition_5_refuses_a_30_s_press_when_the_host_looks_once_a_second(
+    age_ms: int,
+) -> None:
+    """Later ticks waited unread behind the press; the watchdog saw each arrive.
+
+    The newest was first seen when the press was judged, so the least age it
+    gives is under 30 s. The tick before the press was sent just after the
+    look before it, which makes the press at most `now - looked_at` old, and
+    that is already more than 30 s. Slack on top of it let 30.9 s through.
+    """
+
+    async def scenario() -> None:
+        rig = _PacedRig(look_every_ms=1000)
+        await rig.start()
+        await rig.arm()
+        await rig.run_to(_PRESS_AT_MS, drain=True)
+        press = rig.press_now()
+        await rig.run_to(_PRESS_AT_MS + age_ms, drain=False)
+
+        await rig.drain_through(press)
+
+        _refused(rig)
+
+    _run(scenario())
+
+
+@pytest.mark.parametrize("age_ms", [30_000, 30_020, 30_040])
+def test_condition_5_refuses_a_30_s_press_when_the_host_looks_every_50_ms(
+    age_ms: int,
+) -> None:
+    """The production host loop looks at the port every 50 ms."""
+
+    async def scenario() -> None:
+        rig = _PacedRig(look_every_ms=50)
+        await rig.start()
+        await rig.arm()
+        await rig.run_to(_PRESS_AT_MS, drain=True)
+        press = rig.press_now()
+        await rig.run_to(_PRESS_AT_MS + age_ms, drain=False)
+
+        await rig.drain_through(press)
+
+        _refused(rig)
+
+    _run(scenario())
+
+
+@pytest.mark.parametrize("look_every_ms", [1000, 50])
+@pytest.mark.parametrize(
+    ("after_tick_ms", "late_ms"), [(50, 0), (950, 0), (50, 5_000), (950, 5_000)]
+)
+def test_a_press_the_host_was_watching_for_is_still_honoured(
+    look_every_ms: int, after_tick_ms: int, late_ms: int
+) -> None:
+    """Fail-closed must not mean a watched press goes unanswered.
+
+    The arm was sent 40 s earlier, so only the ticks around the press can
+    vouch for it, including when the drain falls 5 s behind.
+    """
+
+    async def scenario() -> None:
+        rig = _PacedRig(look_every_ms=look_every_ms)
+        await rig.start()
+        await rig.arm()
+        pressed_at = 40_000 + after_tick_ms
+        await rig.run_to(pressed_at, drain=True)
+        press = rig.press_now()
+        await rig.run_to(pressed_at + late_ms, drain=False)
+
+        await rig.drain_through(press)
+
+        assert rig.resolves == [(RID, Verdict.APPROVED, DecidedBy.HUMAN)]
+        assert len(rig.closes()) == 1
+
+    _run(scenario())
+
+
+@pytest.mark.parametrize("relay_gated", [True, False])
+def test_condition_5_refuses_a_30_5_s_press_from_a_device_silent_through_a_stall(
+    relay_gated: bool,
+) -> None:
+    """The loop stalled 62 s: 31.5 s before the press and 30.5 s after it.
+
+    The device ticked into the port until the press, then fell silent. Ticks
+    seen before the stall were sent 32.5 s or more before the press. Device
+    time says how much more, and subtracting it leaves no room for the
+    uncertainty in the look; host time alone puts the press past 30 s.
+    """
+
+    async def scenario() -> None:
+        rig = _PacedRig(look_every_ms=1000)
+        await rig.start()
+        await rig.arm(relay_gated=relay_gated)
+        await rig.run_to(41_000, drain=True)
+        await rig.run_to(72_500, drain=False, looks=False)
+        press = rig.press_now()
+        await rig.run_to(103_000, drain=False, looks=False, ticks=False)
+
+        await rig.drain_through(press)
+
+        _refused(rig)
+
+        await rig.drain_rest()
+        rig.clock.advance(3.001)
+        await rig.supervisor.check_watchdog()
+        assert rig.released == [(RID, Verdict.LINK_LOST)]
+        assert rig.closes() == []
+
+    _run(scenario())
+
+
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("rate", [1.015, 1.02])
+def test_a_fast_device_clock_cannot_vouch_for_a_45_s_press_after_an_hour_stall(
+    rate: float, restart: bool
+) -> None:
+    """The device clock runs 1.5% or 2% fast through a 3600 s host stall.
+
+    The press came 45 s before the stall ended. Its device time since the
+    last tick seen before the stall overstates the host time by 54 s or
+    more, which subtracted from the stall made the press look 28 s old. The
+    device then fell silent, or restarted and ticked on its new clock.
+    """
+
+    async def scenario() -> None:
+        rig = _WireRig()
+        await rig.start()
+        await rig.arm()
+
+        def tick_at(k: int) -> float:
+            return k / rate
+
+        for k in range(1, 6):
+            rig.clock.t = tick_at(k) - 0.04
+            await rig.supervisor.check_watchdog()
+            rig.clock.t = tick_at(k)
+            rig.send(tick_line(100 + 1000 * k, armed=True))
+            await rig.drain_rest()
+        pressed_at = tick_at(5) - 0.04 + 3600 - 45
+        k = 6
+        while tick_at(k) < pressed_at:
+            rig.send(tick_line(100 + 1000 * k, armed=True))
+            k += 1
+        press = rig.send(_press_line(100 + round(pressed_at * rate * 1000)))
+        if restart:
+            rig.send(_BOOT_LINE)
+            for second in range(1, 45):
+                rig.send(tick_line(12 + 1000 * second))
+        rig.clock.t = pressed_at + 45
+
+        await rig.drain_through(press)
+
+        _refused(rig)
+
+    _run(scenario())
+
+
+@pytest.mark.parametrize("inflated_ms", [50_000, 361_400])
+def test_an_inflated_press_t_cannot_make_a_45_s_press_look_fresh(
+    inflated_ms: int,
+) -> None:
+    """A press that decodes with a corrupted `t` is no evidence of its own age.
+
+    The watchdog saw every tick before and after the press arrive. Device
+    time from the press frame would have cancelled the 45 s the host saw.
+    """
+
+    async def scenario() -> None:
+        rig = _WireRig()
+        await rig.start()
+        await rig.arm()
+        await rig.tick(2)
+        press = rig.press(after_ms=50 + inflated_ms)
+        await rig.tick(45)
+
+        await rig.drain_through(press)
+
+        _refused(rig)
+
+    _run(scenario())
+
+
+@pytest.mark.parametrize("skew_ms", [50_000, 361_400, -5_000])
+def test_a_press_whose_t_contradicts_the_ticks_before_it_closes_nothing(
+    skew_ms: int,
+) -> None:
+    """DESIGN F4 ignores a corrupted `req`; a corrupted `t` is no better.
+
+    The press is judged at once, so host time alone would pass it. But the
+    device cannot have counted 50 s, or 361 s, since a tick the host saw
+    arrive a second ago, and its clock does not run backwards past the tick
+    before the press. A consistent press straight after still approves.
+    """
+
+    async def scenario() -> None:
+        rig = _WireRig()
+        await rig.start()
+        await rig.arm()
+        await rig.tick(10)
+        bad = rig.press(after_ms=50 + skew_ms)
+
+        await rig.drain_through(bad)
+
+        _refused(rig)
+
+        rig.clock.advance(0.05)
+        good = rig.press(after_ms=100)
+        await rig.drain_through(good)
+
+        assert rig.resolves == [(RID, Verdict.APPROVED, DecidedBy.HUMAN)]
+        assert len(rig.closes()) == 1
+
+    _run(scenario())

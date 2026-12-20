@@ -825,6 +825,8 @@ async def _press_through_audit_stall() -> None:
 
     The device went on ticking into the port. When the loop resumed, the drain
     reached the press before any watchdog turn could see what came after it.
+    A fresh press still decides once the loop has seen the device tick again;
+    until then nothing it has seen since the stall can show a press is young.
     """
     port = WirePort()
     transport = wired(port)
@@ -876,7 +878,11 @@ async def _press_through_audit_stall() -> None:
             await harness.broker.feed_line(await anext(lines))
         await harness.broker.pump()
         assert harness.supervisor.healthy is True
-        port.send(_button_line("approve", victim_id, t=36_150))
+        harness.clock.advance(1.0)
+        port.send(tick_line(37_100, armed=True))
+        await harness.broker.pump()
+        await harness.broker.feed_line(await anext(lines))
+        port.send(_button_line("approve", victim_id, t=37_150))
         await harness.broker.feed_line(await anext(lines))
         body = (await victim).json()
 
