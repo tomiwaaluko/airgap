@@ -165,12 +165,18 @@ def test_hostile_ansi_in_justification_cannot_hijack_terminal() -> None:
 
 
 async def _hostile_justification() -> None:
+    """The broker now refuses C0 controls, so the row is seeded past the boundary.
+
+    The reader must still neutralise whatever text a row carries.
+    """
     harness = _harness(
         risk_class="high",
         policies=(_rule(PolicyAction.ESCALATE, pattern="db.drop_*"),),
     )
-    body = {**AGENT_BODY, "justification": HOSTILE_JUSTIFICATION}
-    armed, task, agent = await _arm(harness, body)
+    armed, task, agent = await _arm(harness)
+    row = harness.store.get(str(armed["request_id"]))
+    assert row is not None
+    row.justification = HOSTILE_JUSTIFICATION
     watcher, inner = _watcher(harness)
     try:
         snapshot = await watcher.tick()

@@ -8,6 +8,8 @@ from collections.abc import AsyncIterator, Awaitable
 from typing import cast
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from airgap.protocol import (
     Ack,
@@ -64,6 +66,34 @@ class AutoAckTransport:
 
     def close(self) -> None:
         self._closed = True
+
+
+class StallingTransport(AutoAckTransport):
+    """Holds one chosen command open so a test can act inside its ack wait.
+
+    `after_frame` decides whether the frame has already reached the device when
+    the stall begins, or is still waiting to be written.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.stall_cmd: str | None = None
+        self.after_frame = False
+        self.stalled = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def write(self, frame: bytes) -> Ack:
+        payload = json.loads(frame.decode("ascii"))
+        if self.stall_cmd is None or payload.get("cmd") != self.stall_cmd:
+            return await super().write(frame)
+        self.stall_cmd = None
+        if self.after_frame:
+            self.writes.append(frame)
+        self.stalled.set()
+        await self.release.wait()
+        if not self.after_frame:
+            self.writes.append(frame)
+        return Ack(int(payload["id"]), True)
 
 
 def _run(coro: Awaitable[None]) -> None:
@@ -148,6 +178,29 @@ def test_lcd_truncation_and_non_ascii_stripping() -> None:
     assert frame["l1"] == "DROP users_produ"
     assert frame["l2"] == "hellocaf"
     assert len(cast(str, frame["l1"])) == 16
+
+
+def test_lcd_control_characters_are_stripped_so_the_frame_fits() -> None:
+    """Each C0 control escapes to six wire bytes; 32 of them overflowed 200."""
+    supervisor, transport, _, _ = _supervisor()
+
+    _run(supervisor.send(LcdCommand(id=1, l1="\x01" * 16, l2="\x00\x1b[2J" * 4 + "ok")))
+
+    frame = _frames(transport)[0]
+    assert frame["l1"] == ""
+    assert frame["l2"] == "[2J[2J[2J[2Jok"
+    assert len(transport.writes[0]) <= 200
+
+
+@settings(max_examples=200, deadline=None)
+@given(st.text(), st.text())
+def test_any_lcd_text_clamps_to_a_frame_that_encodes(l1: str, l2: str) -> None:
+    supervisor, transport, _, _ = _supervisor()
+
+    _run(supervisor.send(LcdCommand(id=65535, l1=l1, l2=l2)))
+
+    assert len(transport.writes) == 1
+    assert len(transport.writes[0]) <= 200
 
 
 def test_arm_req_must_be_eight_lowercase_hex() -> None:
@@ -518,3 +571,39 @@ def test_stale_queued_arm_and_disarm_never_touch_a_newer_arm() -> None:
     assert _ids(transport)[10:] == [20, 21]
     _run(supervisor.on_event(ButtonEvent(which="approve", req="bbbbbbbb", t=30)))
     assert resolved_via == [("bbbbbbbb", Verdict.APPROVED, "human")]
+
+
+class FlakyActuatorTransport(AutoAckTransport):
+    """Writes for the named commands raise until the test heals the port."""
+
+    def __init__(self, failing: set[str]) -> None:
+        super().__init__()
+        self.failing = failing
+
+    async def write(self, frame: bytes) -> Ack:
+        payload = json.loads(frame.decode("ascii"))
+        if payload.get("cmd") in self.failing:
+            raise OSError("serial port vanished")
+        return await super().write(frame)
+
+
+def test_safe_state_retries_actuators_that_failed_on_an_earlier_entry() -> None:
+    """The lease opens the contact; nothing else would show red or raise the flag."""
+    transport = FlakyActuatorTransport({"relay", "flag"})
+    supervisor, _, clock, _ = _supervisor(transport=transport)
+
+    clock.advance(3.001)
+    _run(supervisor.check_watchdog())
+    assert supervisor.healthy is False
+    assert [frame["cmd"] for frame in _frames(transport)] == ["led"]
+
+    transport.failing.clear()
+    _run(supervisor.enter_safe_state("again"))
+    retried = _frames(transport)[1:]
+    assert [frame["cmd"] for frame in retried] == ["relay", "flag"]
+    assert retried[0]["closed"] is False
+    assert retried[1]["up"] is True
+
+    before = len(transport.writes)
+    _run(supervisor.enter_safe_state("third"))
+    assert len(transport.writes) == before

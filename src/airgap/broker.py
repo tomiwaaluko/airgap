@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import json
 import logging
+import math
 import secrets
 import time
 from collections import defaultdict, deque
@@ -14,10 +16,11 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 
 from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
-from airgap.policy import PolicyRule, matches_tool
+from airgap.policy import PolicyRule, matches_tool, resolve
 from airgap.protocol import (
     ArmCommand,
     BootEvent,
@@ -121,11 +124,61 @@ class _PolicyRow:
     updated_by: str = ""
 
 
+def _check_text(value: str) -> str:
+    """Postgres text and jsonb refuse NUL, and no C0 control belongs on the LCD."""
+    if any(ord(char) < 0x20 for char in value):
+        raise ValueError("control characters are not allowed")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError("text must be valid Unicode") from None
+    return value
+
+
+def _check_json(value: object) -> None:
+    if isinstance(value, str):
+        _check_text(value)
+    elif isinstance(value, float) and not math.isfinite(value):
+        raise ValueError("numbers must be finite")
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise ValueError("object keys must be strings")
+            _check_text(key)
+            _check_json(item)
+    elif isinstance(value, list):
+        for item in value:
+            _check_json(item)
+    elif value is not None and not isinstance(value, (bool, int, float)):
+        raise ValueError("only JSON values are allowed")
+
+
 class ApprovalIn(BaseModel):
+    """Refuse at the boundary what the audit chain or the device refuses later.
+
+    Refused here, the request never exists. Refused by the audit or the LCD, it
+    was a broker fault, and Rule 5 sent every other caller home as link_lost.
+    """
+
     actor: str
     tool_name: str
     tool_args: dict[str, object] = Field(default_factory=dict)
     justification: str
+
+    @field_validator("actor", "tool_name", "justification")
+    @classmethod
+    def _plain_text(cls, value: str) -> str:
+        return _check_text(value)
+
+    @field_validator("tool_args")
+    @classmethod
+    def _json_values(cls, value: dict[str, object]) -> dict[str, object]:
+        try:
+            _check_json(value)
+            json.dumps(value, allow_nan=False)
+        except RecursionError:
+            raise ValueError("tool_args is nested too deeply") from None
+        return value
 
 
 class ApprovalOut(BaseModel):
@@ -289,6 +342,10 @@ class Broker:
             _log.exception("safe state entry raised during %s", reason)
 
     async def request_approval(self, body: ApprovalIn) -> ApprovalOut:
+        """A row that raised mid-handler is refused, not left pending forever.
+
+        The exception still propagates, so Rule 5 sees a genuine broker fault.
+        """
         async with self._lock:
             if self._rate_limited(body.tool_name, body.actor):
                 raise HTTPException(status_code=429, detail="rate limited")
@@ -306,7 +363,29 @@ class Broker:
                 created_at=self._clock(),
             )
             self.store.put(row)
+        try:
+            return await self._decide(row)
+        except Exception:
+            with suppress(Exception):
+                self._finalize(
+                    row,
+                    Verdict.LINK_LOST,
+                    DecidedBy.SYSTEM,
+                    "broker fault",
+                    audit=True,
+                )
+            raise
 
+    async def _decide(self, row: StoredRequest) -> ApprovalOut:
+        """Re-resolve after triage, and check health before any approval.
+
+        Triage runs off the loop, and the dial or the policy table can tighten
+        while it does. Resolving the Warden's already-narrowed action again
+        against the current dial and first matching rule keeps the stricter of
+        the two, because `resolve` can only narrow. In the safe state nothing can
+        reach the device, so neither an auto-approve nor an escalation may
+        proceed; both are refused as `link_lost`.
+        """
         self._audit(
             AuditEvent.REQUEST_CREATED,
             row.id,
@@ -316,31 +395,32 @@ class Broker:
                 "tool_args": row.tool_args,
             },
         )
-        matched = self._match_policy(row.tool_name)
         triage = await self._run_triage(row)
+        rule = self._current_rule(row.tool_name)
+        resolved = resolve(triage.resolved, rule, self._dial)
         row.risk_class = triage.assessment.risk_class
         row.reasoning = triage.assessment.reasoning
-        if matched is not None:
-            row.relay_gated = matched.relay_gated
-            row.dwell_s = matched.dwell_s
+        if rule is not None:
+            row.relay_gated = rule.relay_gated
+            row.dwell_s = rule.dwell_s
         self._audit(
             AuditEvent.WARDEN_VERDICT,
             row.id,
             {
                 "proposal": triage.proposal.value,
-                "resolved": triage.resolved.value,
+                "resolved": resolved.value,
                 "risk_class": triage.assessment.risk_class,
                 "reasoning": triage.assessment.reasoning,
             },
         )
-        if triage.proposal is not triage.resolved:
+        if triage.proposal is not resolved:
             self._audit(
                 AuditEvent.POLICY_OVERRIDE,
                 row.id,
-                {"from": triage.proposal.value, "to": triage.resolved.value},
+                {"from": triage.proposal.value, "to": resolved.value},
             )
 
-        if triage.resolved is PolicyAction.BLOCK:
+        if resolved is PolicyAction.BLOCK:
             self._finalize(
                 row,
                 Verdict.DENIED,
@@ -350,7 +430,13 @@ class Broker:
             )
             return _approval_out(row)
 
-        if triage.resolved is PolicyAction.AUTO_APPROVE:
+        if not self.supervisor.healthy:
+            self._finalize(
+                row, Verdict.LINK_LOST, DecidedBy.SYSTEM, "link lost", audit=True
+            )
+            return _approval_out(row)
+
+        if resolved is PolicyAction.AUTO_APPROVE:
             self._finalize(
                 row,
                 Verdict.APPROVED,
@@ -367,11 +453,6 @@ class Broker:
             )
             return _approval_out(row)
 
-        if not self.supervisor.healthy:
-            self._finalize(
-                row, Verdict.LINK_LOST, DecidedBy.SYSTEM, "link lost", audit=True
-            )
-            return _approval_out(row)
         self.supervisor.track_pending(row.id)
         async with self._lock:
             self._queue.append(row.id)
@@ -488,19 +569,9 @@ class Broker:
 
     async def _expire_due(self) -> None:
         now = self._clock()
-        armed = self._armed_id
         for row in list(self.store.pending()):
-            if now - row.created_at < self._expiry_s:
-                continue
-            self._finalize(
-                row,
-                Verdict.EXPIRED,
-                DecidedBy.SYSTEM,
-                "request expired",
-                audit=True,
-            )
-            if armed == row.id:
-                await self._disarm_device()
+            if row.verdict is None and now - row.created_at >= self._expiry_s:
+                await self._system_resolve(row, Verdict.EXPIRED, "request expired")
 
     async def _on_boot(self) -> None:
         if self._armed_id is None:
@@ -508,14 +579,28 @@ class Broker:
         row = self.store.get(self._armed_id)
         if row is None or row.verdict is not None:
             return
-        self._finalize(
-            row,
-            Verdict.DENIED,
-            DecidedBy.SYSTEM,
-            "device_reset",
-            audit=True,
-        )
-        await self._disarm_device()
+        await self._system_resolve(row, Verdict.DENIED, "device_reset")
+
+    async def _system_resolve(
+        self, row: StoredRequest, verdict: Verdict, reason: str
+    ) -> None:
+        """Clear ARMED in the same step as the verdict, not after the disarm ack.
+
+        Awaiting the device first left the Supervisor ARMED with a request that
+        had already been answered, so a matching approve press in that window
+        passed the interlock: a second, human verdict and a relay close.
+        """
+        armed = self._armed_id == row.id
+        try:
+            self._finalize(row, verdict, DecidedBy.SYSTEM, reason, audit=True)
+        finally:
+            if armed:
+                self.supervisor.disarm()
+                self._armed_id = None
+                self._hold_arm_until = self._clock() + ARM_DEAD_TIME_S
+        if armed:
+            with suppress(SupervisorRejection):
+                await self.supervisor.send(DisarmCommand(id=self._ids.next()))
 
     def _on_human_deny(self, ev: ButtonEvent) -> None:
         """Never-block is policy; Supervisor already minted the human verdict."""
@@ -599,16 +684,6 @@ class Broker:
             self._queue.remove(row.id)
         row.event.set()
 
-    async def _disarm_device(self) -> None:
-        try:
-            await self.supervisor.send(DisarmCommand(id=self._ids.next()))
-        except SupervisorRejection:
-            pass
-        finally:
-            self.supervisor.disarm()
-            self._armed_id = None
-            self._hold_arm_until = self._clock() + ARM_DEAD_TIME_S
-
     def _rate_limited(self, tool_name: str, actor: str) -> bool:
         times = self._rates[(tool_name, actor)]
         self._prune_rate(times)
@@ -634,6 +709,17 @@ class Broker:
             if matches_tool(row.tool_pattern, tool_name):
                 return row
         return None
+
+    def _current_rule(self, tool_name: str) -> PolicyRule | None:
+        """First match, the same precedence the Warden's snapshot resolved with."""
+        return next(
+            (
+                rule
+                for rule in self._policy_rules()
+                if matches_tool(rule.tool_pattern, tool_name)
+            ),
+            None,
+        )
 
     def _policy_payload(self, tool_name: str) -> dict[str, object] | None:
         matched = self._match_policy(tool_name)
@@ -887,6 +973,28 @@ def _approval_out(row: StoredRequest) -> ApprovalOut:
     )
 
 
+def _plain(text: str) -> str:
+    return text.encode("ascii", "backslashreplace").decode("ascii")
+
+
+async def _invalid_request(request: Request, exc: Exception) -> JSONResponse:
+    """FastAPI's default 422 echoes the input, and a NaN input made it raise.
+
+    That raise reached the catch-all and entered the safe state, before any
+    token was checked. Say where and why the body is wrong, never what it held.
+    """
+    del request
+    errors = exc.errors() if isinstance(exc, RequestValidationError) else []
+    detail = [
+        {
+            "loc": [_plain(str(part)) for part in error.get("loc", ())],
+            "msg": _plain(str(error.get("msg", ""))),
+        }
+        for error in errors
+    ]
+    return JSONResponse({"detail": detail}, status_code=422)
+
+
 def _route_path(request: Request) -> str:
     route = request.scope.get("route")
     path = getattr(route, "path", None)
@@ -996,6 +1104,7 @@ def create_app(
         await broker.fail_safe("unhandled exception in a request handler")
         return JSONResponse({"detail": "internal error"}, status_code=500)
 
+    app.add_exception_handler(RequestValidationError, _invalid_request)
     app.add_exception_handler(Exception, _unhandled)
     app.state.broker = broker
     app.state.host_loop = host_loop

@@ -14,8 +14,17 @@ from fastapi import FastAPI, Request
 from httpx import ASGITransport, AsyncClient
 from mcp import Client, ClientSession
 from mcp.server.mcpserver import MCPServer
-from test_broker import Harness, _harness, _rule, _startup
+from test_broker import (
+    AGENT_BODY,
+    Harness,
+    _harness,
+    _human_deny,
+    _rule,
+    _startup,
+    _wait_for,
+)
 
+from airgap.broker import ApprovalIn
 from airgap.mcp_server import (
     TOOL_DESCRIPTION,
     create_server,
@@ -23,7 +32,7 @@ from airgap.mcp_server import (
     new_broker_client,
     transport_from_argv,
 )
-from airgap.vocab import PolicyAction
+from airgap.vocab import DecidedBy, PolicyAction
 
 SPEC_DESCRIPTION = (
     "Request human approval for an irreversible action. Blocks until a human "
@@ -175,6 +184,61 @@ async def _denied_text() -> None:
     text = _text(result)
     assert text.startswith("DENIED: ")
     assert not text.startswith("APPROVED:")
+
+
+def test_malformed_arguments_fail_closed_for_that_call_only() -> None:
+    _run(_malformed_arguments_fail_closed())
+
+
+async def _malformed_arguments_fail_closed() -> None:
+    """The stdio parser accepts NaN and Infinity and hands the tool real floats.
+
+    The in-process client launders them to null on the way, so those vectors go
+    through `MCPServer.call_tool`, which receives exactly what stdio delivers.
+    """
+    harness = _harness(strict_audit=True)
+    await _startup(harness)
+    async with AsyncClient(
+        transport=ASGITransport(app=harness.app),
+        base_url="http://127.0.0.1",
+        timeout=None,
+    ) as http:
+        server = create_server(
+            broker_url="http://127.0.0.1",
+            agent_token=harness.agent,
+            actor="mcp/test-session",
+            http_client=http,
+        )
+        victim = asyncio.create_task(
+            harness.broker.request_approval(ApprovalIn.model_validate(AGENT_BODY))
+        )
+        await _wait_for(lambda: harness.broker.armed_id is not None)
+        victim_id = harness.broker.armed_id
+        for arguments in (
+            {**TOOL_ARGS, "tool_args": {"rows": [{"n": float("nan")}]}},
+            {**TOOL_ARGS, "tool_args": {"n": float("-inf")}},
+        ):
+            result = await asyncio.wait_for(
+                server.call_tool("request_approval", arguments), timeout=5
+            )
+            assert _text(result).startswith("DENIED: "), arguments
+        async with Client(server) as client:
+            for arguments in (
+                {**TOOL_ARGS, "tool_name": "db.drop\u0000table"},
+                {**TOOL_ARGS, "tool_args": {"ta\u0000ble": "users"}},
+                {**TOOL_ARGS, "justification": "\x01" * 16},
+            ):
+                result = await asyncio.wait_for(
+                    client.call_tool("request_approval", arguments), timeout=5
+                )
+                assert _text(result).startswith("DENIED: "), arguments
+        assert harness.supervisor.healthy is True
+        assert harness.broker.armed_id == victim_id
+        assert harness.store.pending_count() == 1
+        assert not victim.done()
+        await _human_deny(harness, str(victim_id))
+        out = await victim
+    assert out.decided_by == DecidedBy.HUMAN
 
 
 def test_expired_and_link_lost_map_to_denied_with_verdict() -> None:

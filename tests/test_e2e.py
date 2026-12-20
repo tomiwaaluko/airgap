@@ -14,6 +14,7 @@ from alembic import command
 from alembic.config import Config
 from sqlalchemy import select, text
 from test_broker import (
+    POISONED_BODIES,
     UI_ORIGIN,
     Harness,
     InlineExecutor,
@@ -22,6 +23,7 @@ from test_broker import (
     _human_approve,
     _human_deny,
     _post_approval,
+    _post_raw,
     _rule,
     _startup,
     _wait_armed,
@@ -1040,3 +1042,34 @@ async def _second_press_in_dead_time_binds_to_nothing() -> None:
         second_result = await second_task
     assert _text(second_result).startswith("DENIED: ")
     _assert_audit(harness)
+
+
+def test_poisoned_requests_never_reach_the_production_audit_chain() -> None:
+    """Every vector here once raised inside append() and took the broker down."""
+    _run(_poisoned_requests_production_chain())
+
+
+async def _poisoned_requests_production_chain() -> None:
+    harness = _e2e_harness()
+    async with _client(harness) as client:
+        await _startup(harness)
+        victim = asyncio.create_task(_post_approval(client, harness.agent))
+        armed = await _wait_armed(harness, client)
+        for name in (
+            "tool_args_nan",
+            "tool_args_nested_infinity",
+            "nul_in_actor",
+            "nul_in_nested_tool_args_value",
+            "nul_in_tool_args_key",
+            "tool_args_lone_surrogate",
+            "actor_is_nan",
+        ):
+            response = await _post_raw(client, POISONED_BODIES[name], harness.agent)
+            assert response.status_code == 422, name
+        assert harness.supervisor.healthy is True
+        assert harness.store.pending_count() == 1
+        await _human_deny(harness, str(armed["request_id"]))
+        body = (await victim).json()
+    assert body["verdict"] == Verdict.DENIED
+    assert body["decided_by"] == DecidedBy.HUMAN
+    _assert_audit(harness, expected=SPEC_CONSENT_APPROVE, exact=True)

@@ -31,7 +31,7 @@ from airgap.protocol import (
     encode,
 )
 from airgap.transport import AckTimeout, Transport
-from airgap.vocab import AuditEvent, DecidedBy, LedState, Verdict
+from airgap.vocab import AuditEvent, CommandName, DecidedBy, LedState, Verdict
 
 _ARM_REQ = re.compile(r"^[0-9a-f]{8}$")
 _COMMAND_TYPES = (
@@ -59,6 +59,7 @@ _INTERLOCK_WINDOW_MS = 30_000
 _RENEW_INTERVAL_S = 3.0
 _DEFAULT_DWELL_S = 60
 _ARM_DEAD_TIME_S = 2.0
+_SAFE_ACTUATORS = (CommandName.RELAY, CommandName.LED, CommandName.FLAG)
 
 _log = logging.getLogger(__name__)
 
@@ -111,6 +112,7 @@ class Supervisor:
         self._healthy = True
         self._in_safe_state = False
         self._entering_safe = False
+        self._safe_owed: set[CommandName] = set()
         self._internal_ids = IdAllocator(start=60000)
         self._global_queue: deque[tuple[Command, int]] = deque()
         self._sent_global: deque[float] = deque()
@@ -269,7 +271,7 @@ class Supervisor:
             try:
                 if not already or pending:
                     self._guarded(
-                        "safe_state audit",
+                        "safe state audit",
                         self._audit,
                         AuditEvent.SAFE_STATE,
                         None,
@@ -278,7 +280,7 @@ class Supervisor:
                 if self._on_resolve_pending is not None:
                     for request_id in pending:
                         self._guarded(
-                            "link_lost release",
+                            "safe state link_lost release",
                             self._on_resolve_pending,
                             request_id,
                             Verdict.LINK_LOST,
@@ -286,6 +288,8 @@ class Supervisor:
             finally:
                 try:
                     if not already:
+                        self._safe_owed = set(_SAFE_ACTUATORS)
+                    if self._safe_owed:
                         await self._best_effort_safe_actuators()
                 finally:
                     self._clear_arm_state()
@@ -296,7 +300,7 @@ class Supervisor:
         try:
             callback(*args)
         except Exception:
-            _log.exception("safe state: %s failed; continuing", what)
+            _log.exception("%s failed; continuing", what)
 
     def _prepare(self, cmd: Command) -> Command:
         if isinstance(cmd, LedCommand):
@@ -443,16 +447,29 @@ class Supervisor:
             self._clear_arm_state()
 
     async def _best_effort_safe_actuators(self) -> None:
-        commands: tuple[Command, ...] = (
-            RelayCommand(id=self._internal_ids.next(), closed=False),
-            LedCommand(id=self._internal_ids.next(), state=LedState.RED),
-            FlagCommand(id=self._internal_ids.next(), up=True),
-        )
-        for command in commands:
+        """Owe each actuator until the device acks it; a later entry retries.
+
+        The lease opens the contact within 10 s regardless, but nothing else
+        would ever turn the LED red or raise the flag after a failed first try.
+        """
+        for name in _SAFE_ACTUATORS:
+            if name not in self._safe_owed:
+                continue
+            command = self._safe_actuator(name)
             try:
-                await self._dispatch(command, force=True)
+                ack = await self._dispatch(command, force=True)
             except Exception:
                 _log.exception("safe state: %s actuator failed", command.cmd)
+                continue
+            if ack is not None and ack.ok:
+                self._safe_owed.discard(name)
+
+    def _safe_actuator(self, name: CommandName) -> Command:
+        if name is CommandName.RELAY:
+            return RelayCommand(id=self._internal_ids.next(), closed=False)
+        if name is CommandName.LED:
+            return LedCommand(id=self._internal_ids.next(), state=LedState.RED)
+        return FlagCommand(id=self._internal_ids.next(), up=True)
 
     def _prune(self, times: deque[float], window: float) -> None:
         now = self._clock()
@@ -460,6 +477,13 @@ class Supervisor:
             times.popleft()
 
     async def _on_button(self, ev: ButtonEvent) -> None:
+        """The safe state has already answered every request as link_lost.
+
+        It stays ARMED while its actuator writes are in flight, so a press
+        landing then would otherwise mint a second, human verdict.
+        """
+        if self._in_safe_state:
+            return
         if ev.which in {"deny", "never"}:
             await self._on_deny_or_never(ev)
             return
@@ -518,13 +542,16 @@ class Supervisor:
         The verdict already says approved and stays that way; the record has to
         show the contact never held. `relay_opened` carries the fault because
         spec/05 has no close-failure event, and it is written before the open.
+        A failing audit is logged and must not stop the open or the disarm.
         """
         request_id = self._armed
         self._approve_consumed = True
         self._holding = False
         self._stop_renewing()
         _log.error("relay close failed for %s: %s", request_id, reason)
-        self._audit(
+        self._guarded(
+            "close_failed audit",
+            self._audit,
             AuditEvent.RELAY_OPENED,
             request_id,
             {"fault": "close_failed", "reason": reason},
@@ -633,19 +660,28 @@ class Supervisor:
         await self.send(RelayCommand(id=self._internal_ids.next(), closed=False))
 
     async def _send_disarm(self) -> None:
-        """Clear ARMED even if the disarm frame fails; stuck ARMED blocks the queue."""
+        """Clear ARMED before the frame, not after its ack.
+
+        Every caller has already resolved the request or reopened the contact.
+        Staying ARMED through the ack wait let a press in that window pass the
+        interlock again, and a frame that fails must not leave ARMED stuck. The
+        dead time starts first so nothing can arm during the wait, and restarts
+        after it so the 2 s still run from the ack.
+        """
+        send = self._armed is not None and not self._in_safe_state
+        self._begin_dead_time()
+        self.disarm()
+        if not send:
+            return
         try:
-            if self._armed is not None and not self._in_safe_state:
-                try:
-                    await self._dispatch(
-                        DisarmCommand(id=self._internal_ids.next()),
-                        force=False,
-                    )
-                except SupervisorRejection:
-                    pass
+            await self._dispatch(
+                DisarmCommand(id=self._internal_ids.next()),
+                force=False,
+            )
+        except SupervisorRejection:
+            pass
         finally:
-            self._begin_dead_time()
-            self.disarm()
+            self._dead_until = self._clock() + _ARM_DEAD_TIME_S
 
     def _begin_dead_time(self) -> None:
         self._dead_until = self._clock() + _ARM_DEAD_TIME_S
@@ -667,5 +703,10 @@ class Supervisor:
 
 
 def _lcd_field(value: str) -> str:
-    stripped = "".join(char for char in value if ord(char) < 128)
+    """Rule 2 strips non-ASCII; C0 controls go too, as each costs six wire bytes.
+
+    JSON escapes every control as a six-byte sequence, so two 16-character
+    fields of them overran the 200-byte frame and raised FrameTooLong mid-arm.
+    """
+    stripped = "".join(char for char in value if 0x20 <= ord(char) < 0x80)
     return stripped[:_LCD_WIDTH]

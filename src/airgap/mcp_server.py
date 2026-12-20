@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import uuid
@@ -24,6 +25,10 @@ _TOOL_NAME_DESC = "The action you intend to take, e.g. 'db.drop_table'"
 _TOOL_ARGS_DESC = "The exact arguments you intend to use"
 _JUSTIFICATION_DESC = "Why you believe this action is warranted"
 _EMPTY_TOOL_ARGS: dict[str, object] = {}
+_INVALID_ARGUMENTS = (
+    "DENIED: invalid request: arguments must be finite JSON without control "
+    "characters"
+)
 
 
 def new_broker_client(**kwargs: Any) -> httpx.AsyncClient:
@@ -115,19 +120,38 @@ async def _call_broker(
     justification: str,
     http_client: httpx.AsyncClient | None,
 ) -> str:
-    owns_client = http_client is None
-    client = http_client or new_broker_client()
+    """Bad arguments are refused for this call alone.
+
+    NaN or unencodable text cannot be serialised at all, and the broker answers
+    422 for anything else it could not safely record. Either way this caller
+    gets a denial and no other request is touched.
+    """
     try:
-        response = await client.post(
-            f"{broker_url.rstrip('/')}/request_approval",
-            json={
+        content = json.dumps(
+            {
                 "actor": actor,
                 "tool_name": tool_name,
                 "tool_args": tool_args,
                 "justification": justification,
             },
-            headers={"Authorization": f"Bearer {agent_token}"},
+            allow_nan=False,
+            ensure_ascii=False,
+        ).encode("utf-8")
+    except ValueError:
+        return _INVALID_ARGUMENTS
+    owns_client = http_client is None
+    client = http_client or new_broker_client()
+    try:
+        response = await client.post(
+            f"{broker_url.rstrip('/')}/request_approval",
+            content=content,
+            headers={
+                "Authorization": f"Bearer {agent_token}",
+                "Content-Type": "application/json",
+            },
         )
+        if response.status_code == 422:
+            return _INVALID_ARGUMENTS
         response.raise_for_status()
         payload = response.json()
     finally:

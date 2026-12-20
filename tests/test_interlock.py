@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 
 import pytest
-from test_supervisor import AutoAckTransport, Clock, _frames, _run
+from test_supervisor import (
+    AutoAckTransport,
+    Clock,
+    StallingTransport,
+    _frames,
+    _run,
+)
 
 from airgap.protocol import (
     Ack,
@@ -657,3 +664,91 @@ def test_safe_state_mid_dwell_opens_audits_relay_opened_and_disarms() -> None:
         _run(supervisor.send(RelayCommand(id=60, closed=True)))
     with pytest.raises(SupervisorRejection, match="safe state"):
         supervisor.arm(OTHER)
+
+
+def test_refused_close_still_opens_and_disarms_when_the_fault_audit_raises() -> None:
+    """An audit store failure must not leave the contact uncommanded or ARMED."""
+    transport = CloseRefusingTransport()
+    clock = Clock()
+    attempted: list[str] = []
+
+    def on_audit(event: str, request_id: str | None, payload: object) -> None:
+        del request_id, payload
+        attempted.append(str(event))
+        if event == AuditEvent.RELAY_OPENED:
+            raise RuntimeError("audit store unavailable")
+
+    supervisor = Supervisor(transport, clock=clock, on_audit=on_audit)
+    _arm_acked(supervisor, dwell_s=60)
+
+    _run(supervisor.on_event(_approve(t=200)))
+
+    assert AuditEvent.RELAY_OPENED in attempted
+    cmds = _cmds(transport)
+    close_at = cmds.index("relay")
+    assert _frames(transport)[close_at]["closed"] is True
+    assert "relay" in cmds[close_at + 1 :]
+    assert _opens(transport)
+    assert "disarm" in cmds[close_at + 1 :]
+    assert transport.contact_closed is False
+    _advance(supervisor, clock, 3.0)
+    _arm_acked(supervisor, request_id=OTHER, cmd_id=9, device_t=int(clock.t * 1000) + 1)
+    assert supervisor.healthy is True
+
+
+def test_approve_after_deny_while_disarm_is_in_flight_never_closes() -> None:
+    """Deny resolved R; a press inside the disarm ack wait must fail condition 1."""
+
+    async def scenario() -> None:
+        transport = StallingTransport()
+        supervisor, _, _, resolves, audits, _, _ = _make(transport=transport)
+        supervisor.arm(RID, relay_gated=True)
+        await supervisor.on_event(_tick(t=100, btns=0))
+        await supervisor.send(ArmCommand(id=1, req=RID))
+        transport.stall_cmd = "disarm"
+        deny = asyncio.create_task(supervisor.on_event(_deny(t=200)))
+        await transport.stalled.wait()
+
+        await supervisor.on_event(_approve(t=300))
+        transport.release.set()
+        await deny
+
+        assert resolves == [(RID, Verdict.DENIED, DecidedBy.HUMAN)]
+        assert _closes(transport) == []
+        assert [p for e, _, p in audits if e == AuditEvent.RESOLVED] == [
+            {"verdict": Verdict.DENIED, "decided_by": DecidedBy.HUMAN}
+        ]
+        assert [p for e, _, p in audits if e == AuditEvent.BUTTON] == [
+            {"which": "deny"}
+        ]
+
+    _run(scenario())
+
+
+def test_button_while_safe_state_actuates_cannot_mint_a_human_verdict() -> None:
+    """Safe state released R as link_lost; a press during its writes is no verdict."""
+
+    async def scenario() -> None:
+        transport = StallingTransport()
+        supervisor, _, _, resolves, audits, pending, _ = _make(transport=transport)
+        supervisor.arm(RID, relay_gated=True)
+        await supervisor.on_event(_tick(t=100, btns=0))
+        await supervisor.send(ArmCommand(id=1, req=RID))
+        supervisor.track_pending(RID)
+        transport.stall_cmd = "led"
+        safe = asyncio.create_task(supervisor.enter_safe_state("tick_starvation"))
+        await transport.stalled.wait()
+
+        await supervisor.on_event(_approve(t=300))
+        await supervisor.on_event(_deny(t=310))
+        transport.release.set()
+        await safe
+
+        assert pending == [(RID, Verdict.LINK_LOST)]
+        assert resolves == []
+        assert _closes(transport) == []
+        names = [event for event, _, _ in audits]
+        assert AuditEvent.RESOLVED not in names
+        assert AuditEvent.BUTTON not in names
+
+    _run(scenario())
