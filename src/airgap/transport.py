@@ -31,6 +31,8 @@ class Transport(Protocol):
 
     def poll_ticks(self) -> int: ...
 
+    def newest_tick_t(self) -> int | None: ...
+
     def close(self) -> None: ...
 
 
@@ -98,6 +100,7 @@ class SerialTransport:
         self._event_lines: deque[bytes] = deque()
         self._acks: dict[int, Ack] = {}
         self._ticks_received = 0
+        self._newest_tick_t: int | None = None
         self._closed = False
 
     @property
@@ -136,6 +139,15 @@ class SerialTransport:
         self._ingest_available()
         return self._ticks_received
 
+    def newest_tick_t(self) -> int | None:
+        """The device clock as of the last tick taken off the port, read or not.
+
+        This reads nothing from the port, so it is current as of the last
+        `poll_ticks`. A press that waited in the queue can be dated against
+        ticks still waiting behind it.
+        """
+        return self._newest_tick_t
+
     def close(self) -> None:
         self._closed = True
         self._serial.close()
@@ -161,6 +173,7 @@ class SerialTransport:
                 continue
             if isinstance(decoded, TickEvent):
                 self._ticks_received += 1
+                self._newest_tick_t = decoded.t
             self._event_lines.append(line)
 
 
@@ -171,6 +184,7 @@ class MockTransport:
         self._script = deque(script)
         self._queued_lines: deque[bytes] = deque()
         self._ticks_received = 0
+        self._newest_tick_t: int | None = None
         self._closed = False
         self.writes: list[bytes] = []
 
@@ -205,6 +219,9 @@ class MockTransport:
         """A script line arrives when consumed; one queued by `write` is unread."""
         return self._ticks_received
 
+    def newest_tick_t(self) -> int | None:
+        return self._newest_tick_t
+
     def close(self) -> None:
         self._closed = True
 
@@ -214,8 +231,11 @@ class MockTransport:
         line = self._script.popleft()
         if line is None:
             self._closed = True
-        elif isinstance(decode(line), TickEvent):
+            return None
+        decoded = decode(line)
+        if isinstance(decoded, TickEvent):
             self._ticks_received += 1
+            self._newest_tick_t = decoded.t
         return line
 
 

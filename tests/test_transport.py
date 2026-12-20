@@ -143,6 +143,38 @@ def test_mock_counts_a_scripted_tick_when_it_arrives_not_when_it_is_read() -> No
     assert transport.poll_ticks() == 2
 
 
+_PRESS_1500 = b'{"ev":"btn","which":"approve","req":"a91f3c2e","t":1500}\n'
+
+
+def test_serial_dates_the_newest_arrived_tick_without_reading_a_line() -> None:
+    """R-1: a press can be dated against ticks still waiting behind it."""
+    serial = _FakeSerial([_TICK_1000 + _PRESS_1500, _TICK_2000 + b"garbage\n"])
+    transport = SerialTransport("COM_TEST", serial_factory=lambda **_: serial)
+
+    assert transport.newest_tick_t() is None
+    transport.poll_ticks()
+    assert transport.newest_tick_t() == 1000
+    transport.poll_ticks()
+    assert transport.newest_tick_t() == 2000
+    assert asyncio.run(_collect(transport.read_lines())) == [
+        _TICK_1000,
+        _PRESS_1500,
+        _TICK_2000,
+        b"garbage\n",
+    ]
+    assert transport.newest_tick_t() == 2000
+
+
+def test_mock_dates_a_scripted_tick_when_it_arrives_not_when_it_is_read() -> None:
+    transport = MockTransport([_TICK_1000, b'{"id":1,"ok":true}\n', _TICK_2000])
+
+    assert transport.newest_tick_t() is None
+    assert asyncio.run(transport.write(b'{"id":1,"cmd":"ping"}\n')) == Ack(1, True)
+    assert transport.newest_tick_t() == 1000
+    assert asyncio.run(_collect(transport.read_lines())) == [_TICK_1000, _TICK_2000]
+    assert transport.newest_tick_t() == 2000
+
+
 def _collect_lines(lines: list[bytes]) -> list[Ack | BootEvent | TickEvent | None]:
     from airgap.protocol import decode
 

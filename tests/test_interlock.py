@@ -10,8 +10,11 @@ from test_supervisor import (
     AutoAckTransport,
     Clock,
     StallingTransport,
+    WirePort,
     _frames,
     _run,
+    tick_line,
+    wired,
 )
 
 from airgap.protocol import (
@@ -750,5 +753,391 @@ def test_button_while_safe_state_actuates_cannot_mint_a_human_verdict() -> None:
         names = [event for event, _, _ in audits]
         assert AuditEvent.RESOLVED not in names
         assert AuditEvent.BUTTON not in names
+
+    _run(scenario())
+
+
+def _press_line(t: int, *, req: str = RID) -> bytes:
+    frame = {"ev": "btn", "which": "approve", "req": req, "t": t}
+    return json.dumps(frame, separators=(",", ":")).encode("ascii") + b"\n"
+
+
+_BOOT_LINE = b'{"ev":"boot","fw":"1.0.0","t":12}\n'
+
+
+class _WireRig:
+    """A device on a pyserial-shaped port that ticks once a second.
+
+    Nothing reads the port unless a test drains it, the way a busy or stalled
+    host loop left an approve press waiting with newer ticks behind it (R-1).
+    The watchdog runs only when a test gives it a turn.
+    """
+
+    def __init__(self, *, device_t: int = 100) -> None:
+        self.port = WirePort()
+        self.clock = Clock()
+        self.device_t = device_t
+        self.resolves: list[tuple[str, str, str]] = []
+        self.released: list[tuple[str, str]] = []
+        self.audits: list[tuple[str, str | None, object]] = []
+        transport = wired(self.port)
+        self.supervisor = Supervisor(
+            transport,
+            clock=self.clock,
+            on_resolve=lambda request_id, verdict, decided_by: self.resolves.append(
+                (request_id, verdict, decided_by)
+            ),
+            on_resolve_pending=lambda request_id, verdict: self.released.append(
+                (request_id, verdict)
+            ),
+            on_audit=lambda event, request_id, payload: self.audits.append(
+                (event, request_id, payload)
+            ),
+        )
+        self._lines = transport.read_lines()
+        self._sent = 0
+        self._fed = 0
+
+    def send(self, line: bytes) -> bytes:
+        self.port.send(line)
+        self._sent += 1
+        return line
+
+    async def start(self) -> None:
+        self.send(tick_line(self.device_t))
+        await self.drain_rest()
+
+    async def arm(self, request_id: str = RID, *, cmd_id: int = 1) -> None:
+        self.supervisor.arm(request_id, relay_gated=True)
+        await self.supervisor.send(ArmCommand(id=cmd_id, req=request_id))
+        self.supervisor.track_pending(request_id)
+
+    async def tick(self, seconds: int = 1, *, watchdog: bool = True) -> None:
+        for _ in range(seconds):
+            self.clock.advance(1.0)
+            self.device_t += 1000
+            self.send(tick_line(self.device_t, armed=True))
+            if watchdog:
+                await self.supervisor.check_watchdog()
+
+    def press(self, *, after_ms: int = 0, req: str = RID) -> bytes:
+        return self.send(_press_line(self.device_t + after_ms, req=req))
+
+    def restart(self) -> None:
+        self.send(_BOOT_LINE)
+        self.device_t = 12
+
+    async def drain_through(self, wanted: bytes) -> None:
+        while True:
+            line = await anext(self._lines)
+            self._fed += 1
+            await self.supervisor.feed_line(line)
+            if line == wanted:
+                return
+
+    async def drain_rest(self) -> None:
+        while self._fed < self._sent:
+            self._fed += 1
+            await self.supervisor.feed_line(await anext(self._lines))
+
+    def frames(self, cmd: str) -> list[dict[str, object]]:
+        decoded = [json.loads(frame.decode("ascii")) for frame in self.port.written]
+        return [frame for frame in decoded if frame.get("cmd") == cmd]
+
+    def closes(self) -> list[dict[str, object]]:
+        return [frame for frame in self.frames("relay") if frame["closed"] is True]
+
+    def recorded(self, event: AuditEvent) -> list[object]:
+        return [payload for name, _, payload in self.audits if name == event]
+
+
+def test_condition_5_rejects_a_press_handled_31_s_late_behind_unread_ticks() -> None:
+    """R-1: the press waited unread while the device kept ticking behind it.
+
+    The drain then handled it in wire order, before any of those ticks, so
+    neither the time it was handled nor the last handled tick showed its age.
+    The ticks that arrived meanwhile do.
+    """
+
+    async def scenario() -> None:
+        rig = _WireRig()
+        await rig.start()
+        await rig.arm()
+        await rig.tick()
+        stale = rig.press()
+        await rig.tick(31)
+        assert rig.supervisor.healthy is True
+
+        await rig.drain_through(stale)
+
+        assert rig.resolves == []
+        assert rig.closes() == []
+        assert rig.recorded(AuditEvent.BUTTON) == []
+        assert rig.recorded(AuditEvent.RESOLVED) == []
+
+        await rig.drain_rest()
+        rig.clock.advance(0.05)
+        fresh = rig.press(after_ms=50)
+        await rig.drain_through(fresh)
+
+        assert rig.resolves == [(RID, Verdict.APPROVED, DecidedBy.HUMAN)]
+        assert len(rig.closes()) == 1
+
+    _run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("late_s", "honoured"),
+    [(0.0, True), (5.0, True), (29.999, True), (30.0, False), (120.0, False)],
+)
+def test_condition_5_bounds_how_late_a_press_may_be_handled(
+    late_s: float, honoured: bool
+) -> None:
+    """Ordinary drain lag is not a denial; 30 s since the press is."""
+
+    async def scenario() -> None:
+        rig = _WireRig()
+        await rig.start()
+        await rig.arm()
+        await rig.tick()
+        press = rig.press()
+        whole = int(late_s)
+        await rig.tick(whole)
+        rig.clock.advance(late_s - whole)
+
+        await rig.drain_through(press)
+
+        if honoured:
+            assert rig.resolves == [(RID, Verdict.APPROVED, DecidedBy.HUMAN)]
+            assert len(rig.closes()) == 1
+        else:
+            assert rig.resolves == []
+            assert rig.closes() == []
+
+    _run(scenario())
+
+
+def test_condition_5_rejects_a_press_that_waited_in_the_port_through_a_stall() -> None:
+    """The loop stalled for 34 s, so no watchdog saw the ticks behind the press.
+
+    After the stall the drain reached the press first. Ticks seen before the
+    stall still pin the device clock to the host's.
+    """
+
+    async def scenario() -> None:
+        rig = _WireRig()
+        await rig.start()
+        await rig.arm()
+        await rig.tick(2)
+        press = rig.press(after_ms=50)
+        await rig.tick(34, watchdog=False)
+
+        await rig.drain_through(press)
+
+        assert rig.resolves == []
+        assert rig.closes() == []
+
+        await rig.drain_rest()
+        await rig.supervisor.check_watchdog()
+        assert rig.supervisor.healthy is True
+
+    _run(scenario())
+
+
+def test_condition_5_dates_a_press_that_no_watchdog_turn_ever_saw_coming() -> None:
+    """Condition 5 must not depend on the watchdog having had a turn.
+
+    The loop stalled straight after arming, so no tick was ever seen arriving
+    before the drain reached the press. The ticks the drain took off the port
+    with it are the newest device time there is.
+    """
+
+    async def scenario() -> None:
+        rig = _WireRig()
+        await rig.start()
+        await rig.arm()
+        await rig.tick(2, watchdog=False)
+        press = rig.press(after_ms=50)
+        await rig.tick(34, watchdog=False)
+
+        await rig.drain_through(press)
+
+        assert rig.resolves == []
+        assert rig.closes() == []
+
+    _run(scenario())
+
+
+def test_condition_5_rejects_a_press_from_a_device_that_then_fell_silent() -> None:
+    """No tick ever arrives after the press, and the loop stalls past 30 s.
+
+    There is nothing newer to date the press against, but the tick seen just
+    before it is enough. The silence itself is still Rule 5's to answer.
+    """
+
+    async def scenario() -> None:
+        rig = _WireRig()
+        await rig.start()
+        await rig.arm()
+        await rig.tick(2)
+        press = rig.press(after_ms=50)
+        rig.clock.advance(31.0)
+
+        await rig.drain_through(press)
+
+        assert rig.resolves == []
+        assert rig.closes() == []
+
+        rig.clock.advance(3.001)
+        await rig.supervisor.check_watchdog()
+        assert rig.released == [(RID, Verdict.LINK_LOST)]
+
+    _run(scenario())
+
+
+def test_condition_5_rejects_a_stale_press_when_the_device_restarted_after_it() -> None:
+    """Ticks from after the restart cannot be compared with the press.
+
+    The ticks seen before the restart still can, and the press is judged
+    before the restart is reached in wire order, so they are still there.
+    """
+
+    async def scenario() -> None:
+        rig = _WireRig()
+        await rig.start()
+        await rig.arm()
+        await rig.tick()
+        press = rig.press(after_ms=50)
+        await rig.tick(31)
+        rig.restart()
+        await rig.tick(2)
+
+        await rig.drain_through(press)
+
+        assert rig.resolves == []
+        assert rig.closes() == []
+
+    _run(scenario())
+
+
+def test_ticks_from_before_a_device_restart_do_not_age_a_later_press() -> None:
+    """After an hour of uptime the restarted clock reads seconds again.
+
+    Once the restart has been handled, a fresh press against a newly armed
+    request must not look an hour old.
+    """
+
+    async def scenario() -> None:
+        rig = _WireRig(device_t=3_600_100)
+        await rig.start()
+        await rig.arm()
+        await rig.tick(3)
+        rig.restart()
+        await rig.tick(2)
+        await rig.drain_rest()
+        rig.supervisor.disarm()
+
+        await rig.arm(OTHER, cmd_id=2)
+        await rig.tick()
+        press = rig.press(after_ms=50, req=OTHER)
+        await rig.drain_through(press)
+
+        assert rig.resolves == [(OTHER, Verdict.APPROVED, DecidedBy.HUMAN)]
+        assert len(rig.closes()) == 1
+
+    _run(scenario())
+
+
+def test_a_stale_press_just_after_a_handled_restart_is_still_dated() -> None:
+    """Handling the restart drops every sighting, including newer ones.
+
+    The device had been up two seconds and its boot line was lost. The next
+    request armed while the drain was still behind the restart, so its press
+    passes condition 4, and the press then waited 31 s. When the drain reaches
+    it every tick behind it has already been counted, so judging the press
+    must sight the newest one again rather than wait for another to arrive.
+    """
+
+    async def scenario() -> None:
+        rig = _WireRig()
+        await rig.start()
+        await rig.arm()
+        await rig.tick(2)
+        rig.device_t = 12
+        await rig.tick(2)
+        rig.supervisor.disarm()
+        await rig.arm(OTHER, cmd_id=2)
+        press = rig.press(after_ms=50, req=OTHER)
+        await rig.tick(31)
+
+        await rig.drain_through(press)
+
+        assert rig.resolves == []
+        assert rig.closes() == []
+
+    _run(scenario())
+
+
+def test_ticks_from_more_than_one_window_before_the_press_do_not_age_it() -> None:
+    """An hour on a device clock 1% slow drifts 36 s from the host's.
+
+    Dating a fresh press against a tick that old would refuse it. Only ticks
+    within one window of the press count, where drift is a fraction of a
+    second.
+    """
+    supervisor, transport, clock, resolves, _, _, _ = _make()
+    _arm_acked(supervisor, device_t=100)
+    transport.ticks_arrived, transport.newest_t = 1, 100
+    _run(supervisor.check_watchdog())
+    clock.advance(3636.0)
+    _run(supervisor.on_event(_tick(t=3_600_100)))
+    transport.ticks_arrived, transport.newest_t = 2, 3_600_100
+    _run(supervisor.check_watchdog())
+
+    _run(supervisor.on_event(_approve(t=3_600_150)))
+
+    assert resolves == [(RID, Verdict.APPROVED, DecidedBy.HUMAN)]
+    assert len(_closes(transport)) == 1
+
+
+def test_a_port_that_fails_while_a_press_is_dated_enters_safe_state() -> None:
+    """The press cannot be dated against a port that cannot be read."""
+
+    async def scenario() -> None:
+        rig = _WireRig()
+        await rig.start()
+        await rig.arm()
+        await rig.tick()
+        rig.port.error = OSError("serial port vanished")
+
+        await rig.supervisor.feed_line(_press_line(rig.device_t + 50))
+
+        assert rig.supervisor.healthy is False
+        assert rig.recorded(AuditEvent.SAFE_STATE) == [
+            {"reason": "serial_error", "armed": RID}
+        ]
+        assert rig.released == [(RID, Verdict.LINK_LOST)]
+        assert rig.resolves == []
+        assert rig.closes() == []
+
+    _run(scenario())
+
+
+def test_renewal_outlives_the_30_s_window_once_a_fresh_press_closed() -> None:
+    """Condition 5 gates the close only; holding the contact is renewal's job."""
+
+    async def scenario() -> None:
+        rig = _WireRig()
+        await rig.start()
+        await rig.arm()
+        await rig.tick()
+        press = rig.press(after_ms=50)
+        await rig.drain_through(press)
+        assert len(rig.closes()) == 1
+
+        await rig.tick(45)
+
+        assert len(rig.frames("relay_renew")) == 15
+        assert [f for f in rig.frames("relay") if f["closed"] is False] == []
 
     _run(scenario())

@@ -49,6 +49,7 @@ class AutoAckTransport:
         self._closed = False
         self.timeout_on_relay = False
         self.ticks_arrived = 0
+        self.newest_t: int | None = None
 
     @property
     def connected(self) -> bool:
@@ -67,6 +68,9 @@ class AutoAckTransport:
 
     def poll_ticks(self) -> int:
         return self.ticks_arrived
+
+    def newest_tick_t(self) -> int | None:
+        return self.newest_t
 
     def close(self) -> None:
         self._closed = True

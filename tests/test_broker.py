@@ -745,6 +745,146 @@ async def _silence_after_waiting_ticks() -> None:
     )
 
 
+def _wire_closes(port: WirePort) -> list[dict[str, object]]:
+    frames = [json.loads(frame.decode("ascii")) for frame in port.written]
+    return [
+        frame
+        for frame in frames
+        if frame.get("cmd") == "relay" and frame.get("closed") is True
+    ]
+
+
+def _resolved_for(harness: Harness, request_id: str) -> list[object]:
+    return [
+        payload
+        for event, rid, payload in harness.audits
+        if event == AuditEvent.RESOLVED and rid == request_id
+    ]
+
+
+def test_a_press_handled_31_s_late_behind_unread_ticks_approves_nothing() -> None:
+    _run(_stale_press_behind_unread_ticks())
+
+
+async def _stale_press_behind_unread_ticks() -> None:
+    """R-1: with F-1 closed, a lagging drain no longer ends in link_lost.
+
+    The armed request stays healthy while the press waits 31 s unread, so the
+    press itself must be refused as stale when the drain reaches it ahead of
+    the ticks that arrived after it. A fresh press still decides.
+    """
+    port = WirePort()
+    transport = wired(port)
+    harness = _harness(
+        transport=transport,
+        policies=(_rule(PolicyAction.ESCALATE, relay_gated=True),),
+    )
+    async with _client(harness) as client:
+        await _startup(harness)
+        victim = asyncio.create_task(_post_approval(client, harness.agent))
+        await _wait_for(lambda: _arm_written(port))
+        victim_id = harness.broker.armed_id
+        assert victim_id is not None
+        lines = transport.read_lines()
+        port.send(tick_line(1_100, armed=True))
+        port.send(_button_line("approve", victim_id, t=1_150))
+        for second in range(1, 33):
+            if second > 1:
+                port.send(tick_line(100 + second * 1000, armed=True))
+            harness.clock.advance(1.0)
+            await harness.broker.pump()
+        assert harness.supervisor.healthy is True
+        assert harness.broker.armed_id == victim_id
+
+        await harness.broker.feed_line(await anext(lines))
+        await harness.broker.feed_line(await anext(lines))
+        await asyncio.sleep(0)
+
+        assert not victim.done()
+        assert _wire_closes(port) == []
+        assert _resolved_for(harness, victim_id) == []
+        assert harness.broker.armed_id == victim_id
+
+        for _ in range(31):
+            await harness.broker.feed_line(await anext(lines))
+        port.send(_button_line("approve", victim_id, t=32_150))
+        await harness.broker.feed_line(await anext(lines))
+        body = (await victim).json()
+
+    assert body["verdict"] == Verdict.APPROVED
+    assert body["decided_by"] == DecidedBy.HUMAN
+    assert len(_wire_closes(port)) == 1
+
+
+def test_a_press_that_waited_out_an_audit_stall_approves_nothing() -> None:
+    _run(_press_through_audit_stall())
+
+
+async def _press_through_audit_stall() -> None:
+    """R-1: one audit append held the loop for 34 s while the human pressed.
+
+    The device went on ticking into the port. When the loop resumed, the drain
+    reached the press before any watchdog turn could see what came after it.
+    """
+    port = WirePort()
+    transport = wired(port)
+    during_stall: list[Callable[[], None]] = []
+
+    def hold_the_loop(event: str) -> None:
+        if event == AuditEvent.REQUEST_CREATED and during_stall:
+            during_stall.pop()()
+
+    harness = _harness(
+        transport=transport,
+        policies=(
+            _rule(PolicyAction.BLOCK, pattern="flood.*", min_dial=0),
+            _rule(PolicyAction.ESCALATE, relay_gated=True),
+        ),
+        on_audit_hook=hold_the_loop,
+    )
+    async with _client(harness) as client:
+        await _startup(harness)
+        victim = asyncio.create_task(_post_approval(client, harness.agent))
+        await _wait_for(lambda: _arm_written(port))
+        victim_id = harness.broker.armed_id
+        assert victim_id is not None
+        lines = transport.read_lines()
+        for second in range(1, 3):
+            port.send(tick_line(100 + second * 1000, armed=True))
+            harness.clock.advance(1.0)
+            await harness.broker.pump()
+            await harness.broker.feed_line(await anext(lines))
+
+        def device_while_the_loop_is_held() -> None:
+            port.send(_button_line("approve", victim_id, t=2_150))
+            for second in range(3, 37):
+                harness.clock.advance(1.0)
+                port.send(tick_line(100 + second * 1000, armed=True))
+
+        during_stall.append(device_while_the_loop_is_held)
+        flood = await _post_approval(client, harness.agent, _flood_body(1, 0))
+        assert flood.json()["verdict"] == Verdict.DENIED
+
+        await harness.broker.feed_line(await anext(lines))
+        await asyncio.sleep(0)
+
+        assert not victim.done()
+        assert _wire_closes(port) == []
+        assert _resolved_for(harness, victim_id) == []
+
+        for _ in range(34):
+            await harness.broker.feed_line(await anext(lines))
+        await harness.broker.pump()
+        assert harness.supervisor.healthy is True
+        port.send(_button_line("approve", victim_id, t=36_150))
+        await harness.broker.feed_line(await anext(lines))
+        body = (await victim).json()
+
+    assert body["verdict"] == Verdict.APPROVED
+    assert body["decided_by"] == DecidedBy.HUMAN
+    assert len(_wire_closes(port)) == 1
+
+
 def test_startup_marks_pending_link_lost() -> None:
     _run(_startup_recovery())
 

@@ -56,6 +56,7 @@ _RELAY_WINDOW_S = 1.0
 _LCD_WIDTH = 16
 _INTERLOCK_WINDOW_S = 30.0
 _INTERLOCK_WINDOW_MS = 30_000
+_TICK_ARRIVALS_KEPT = 64
 _RENEW_INTERVAL_S = 3.0
 _DEFAULT_DWELL_S = 60
 _ARM_DEAD_TIME_S = 2.0
@@ -87,6 +88,9 @@ class Supervisor:
         self._on_audit = on_audit
         self._last_tick = self._clock()
         self._ticks_arrived = 0
+        self._tick_arrivals: deque[tuple[int, float]] = deque(
+            maxlen=_TICK_ARRIVALS_KEPT
+        )
         self._last_tick_device_t: int | None = None
         self._unparseable = 0
         self._pending: list[str] = []
@@ -175,6 +179,7 @@ class Supervisor:
 
     async def on_event(self, ev: Event) -> None:
         if isinstance(ev, TickEvent):
+            self._forget_arrivals_on_reset(ev.t)
             self._last_tick = self._clock()
             self._last_tick_device_t = ev.t
             if ev.btns == 0:
@@ -247,8 +252,8 @@ class Supervisor:
             return
         await self.tick_cycle()
 
-    def _note_arrived_ticks(self) -> None:
-        """Credit a tick when the watchdog first sees that it arrived.
+    def _note_arrived_ticks(self, *, resight: bool = False) -> None:
+        """Credit a tick when the Supervisor first sees that it arrived.
 
         The transport's count is cumulative, so a tick first seen here arrived
         after the previous check: it is credited at most one watchdog period
@@ -256,11 +261,34 @@ class Supervisor:
         that stalls or goes backwards is never mistaken for a tick. The tick
         itself is still handled in wire order by `serve_link`; nothing is
         consumed here.
+
+        The newest tick is also kept with the moment it was seen, which pairs
+        the two clocks for condition 5. A press is judged only after a check
+        here, so dating it never waits on the watchdog having had a turn, and
+        `resight` pairs the newest tick with now even if it was counted before,
+        because a handled restart may have dropped its earlier pairing.
         """
         arrived = self._transport.poll_ticks()
-        if arrived > self._ticks_arrived:
-            self._last_tick = self._clock()
+        fresh = arrived > self._ticks_arrived
         self._ticks_arrived = arrived
+        if fresh:
+            self._last_tick = self._clock()
+        if fresh or resight:
+            newest = self._transport.newest_tick_t()
+            if newest is not None:
+                self._tick_arrivals.append((newest, self._clock()))
+
+    def _forget_arrivals_on_reset(self, device_t: int) -> None:
+        """A handled tick older than the one before it means the device restarted.
+
+        Its clock restarted too, so ticks seen before the restart would make
+        every later press look ancient. Ticks are handled in wire order, so
+        every press sent before the restart has already been judged by now.
+        Ticks seen after the restart are dropped with them, which is why a
+        press is dated against the newest tick sighted again as it is judged.
+        """
+        if self._last_tick_device_t is not None and device_t < self._last_tick_device_t:
+            self._tick_arrivals.clear()
 
     async def tick_cycle(self) -> None:
         """Drive queued frames, renewals and dwell from the injected clock."""
@@ -518,6 +546,11 @@ class Supervisor:
             return
         if ev.which != "approve":
             return
+        try:
+            self._note_arrived_ticks(resight=True)
+        except OSError:
+            await self.enter_safe_state("serial_error")
+            return
         self._seq += 1
         self._approve = ev
         self._approve_seq = self._seq
@@ -618,7 +651,33 @@ class Supervisor:
             and self._last_tick_device_t - self._approve.t >= _INTERLOCK_WINDOW_MS
         ):
             return 5
+        if self._press_age_s(self._approve.t) >= _INTERLOCK_WINDOW_S:
+            return 5
         return None
+
+    def _press_age_s(self, press_t: int) -> float:
+        """The least time that can have passed since the device sent the press.
+
+        When a press is handled says nothing about when it was sent: it may
+        have waited in the queue, or in the port while the loop stalled, with
+        newer ticks behind it (R-1). Device time does. A tick was sent no later
+        than the host first saw it arrive, so a press stamped `d` ms after that
+        tick was sent no later than `d` ms after that sighting, and a tick
+        stamped after the press bounds its age from the other side. Both hold
+        however long the press then sat unread, and whether or not the device
+        is still sending. Ticks from more than one window before the press are
+        left out, so drift between the two clocks stays a fraction of a second.
+        """
+        now = self._clock()
+        earliest = press_t - _INTERLOCK_WINDOW_MS
+        return max(
+            (
+                (now - seen_at) + (tick_t - press_t) / 1000
+                for tick_t, seen_at in self._tick_arrivals
+                if tick_t >= earliest
+            ),
+            default=0.0,
+        )
 
     def _ensure_human_resolved(self) -> None:
         if self._human_resolved or self._armed is None:
