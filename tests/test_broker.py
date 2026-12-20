@@ -24,6 +24,7 @@ from test_warden import (
 
 from airgap.broker import (
     BIND_HOST,
+    MAX_TOOL_ARGS_DEPTH,
     ApprovalIn,
     PolicyUpdate,
     RequestStore,
@@ -1310,6 +1311,16 @@ def _body(**fields: object) -> bytes:
     return json.dumps({**AGENT_BODY, **fields}).encode("ascii")
 
 
+def _nested_tool_args(
+    depth: int, *, container: str = "object", leaf: object = "users_backup"
+) -> dict[str, object]:
+    """`depth` nested containers, counting tool_args itself as the first."""
+    value = leaf
+    for _ in range(depth - 1):
+        value = {"k": value} if container == "object" else [value]
+    return {"k": value}
+
+
 _RAW_HEAD = b'{"actor":"claude-code/session-4f2a","tool_name":"db.drop_table",'
 POISONED_BODIES: dict[str, bytes] = {
     "tool_args_nan": _RAW_HEAD + b'"tool_args":{"n":NaN},"justification":"j"}',
@@ -1329,6 +1340,9 @@ POISONED_BODIES: dict[str, bytes] = {
     ),
     "nul_in_tool_args_key": _body(tool_args={"ta\u0000ble": "users"}),
     "c0_in_tool_args_value": _body(tool_args={"table": "users\x1b[2J"}),
+    "nul_at_deepest_legal_level": _body(
+        tool_args=_nested_tool_args(MAX_TOOL_ARGS_DEPTH, leaf="users\u0000")
+    ),
 }
 
 
@@ -1797,3 +1811,140 @@ async def _unrecordable_warden_reasoning(vector: str, path: str) -> None:
             and isinstance(payload, dict)
             and payload.get("verdict") == Verdict.LINK_LOST
         ]
+
+
+TOO_DEEP_TOOL_ARGS = (MAX_TOOL_ARGS_DEPTH + 1, 97, 120, 480, 700, 1000)
+
+
+@pytest.mark.parametrize("container", ["object", "array"])
+def test_tool_args_depth_bound_counts_objects_and_arrays_alike(
+    container: str,
+) -> None:
+    legal = _nested_tool_args(MAX_TOOL_ARGS_DEPTH, container=container)
+    assert ApprovalIn.model_validate({**AGENT_BODY, "tool_args": legal})
+    with pytest.raises(ValueError, match="nested too deeply"):
+        ApprovalIn.model_validate(
+            {
+                **AGENT_BODY,
+                "tool_args": _nested_tool_args(
+                    MAX_TOOL_ARGS_DEPTH + 1, container=container
+                ),
+            }
+        )
+
+
+async def _post_settled(
+    harness: Harness, client: AsyncClient, tool_args: dict[str, object]
+) -> asyncio.Task[Any]:
+    """Return once the request is answered or queued behind the armed one."""
+    raw = json.dumps({**AGENT_BODY, "tool_args": tool_args}).encode("ascii")
+    task = asyncio.create_task(
+        client.post(
+            "/request_approval",
+            content=raw,
+            headers=_auth(harness.agent, **{"Content-Type": "application/json"}),
+        )
+    )
+    await _wait_for(
+        lambda: task.done() or bool(harness.broker.pending_payload()["queue"]),
+        steps=1000,
+    )
+    return task
+
+
+@pytest.mark.parametrize("container", ["object", "array"])
+@pytest.mark.parametrize("depth", TOO_DEEP_TOOL_ARGS)
+def test_tool_args_too_deep_to_read_back_is_422_and_the_armed_request_stays_armed(
+    depth: int, container: str
+) -> None:
+    """Accepted, these broke GET /pending, GET /audit, or append() later.
+
+    Each of those raised into the catch-all, Rule 5 entered the safe state,
+    and the request already armed on the device was released as link_lost.
+    """
+    _run(_too_deep_tool_args(depth, container))
+
+
+async def _too_deep_tool_args(depth: int, container: str) -> None:
+    harness = _harness(strict_audit=True)
+    async with _client(harness) as client:
+        await _startup(harness)
+        victim = asyncio.create_task(_post_approval(client, harness.agent))
+        victim_id = str((await _wait_armed(harness, client))["request_id"])
+        writes = len(harness.transport.writes)
+        audits = len(harness.audits)
+
+        hostile = await _post_settled(
+            harness, client, _nested_tool_args(depth, container=container)
+        )
+
+        assert hostile.done(), "accepted and queued behind the armed request"
+        response = hostile.result()
+        assert response.status_code == 422
+        assert "nested too deeply" in response.text
+        for path in ("/pending", "/audit"):
+            read = await client.get(path, headers=_auth(harness.ui_ro))
+            assert read.status_code == 200, path
+        assert harness.supervisor.healthy is True
+        assert harness.audits[audits:] == []
+        assert len(harness.transport.writes) == writes
+        assert harness.broker.armed_id == victim_id
+        assert harness.store.pending_count() == 1
+        assert not victim.done()
+
+        await _human_approve(harness, victim_id)
+        body = (await asyncio.wait_for(victim, timeout=5)).json()
+        assert body["verdict"] == Verdict.APPROVED
+        assert body["decided_by"] == DecidedBy.HUMAN
+        assert harness.supervisor.healthy is True
+
+
+@pytest.mark.parametrize("container", ["object", "array"])
+def test_deepest_legal_tool_args_stays_readable_queued_and_armed(
+    container: str,
+) -> None:
+    """The bound refuses only what a reader cannot serve back."""
+    _run(_deepest_legal_tool_args(container))
+
+
+async def _deepest_legal_tool_args(container: str) -> None:
+    deep = _nested_tool_args(MAX_TOOL_ARGS_DEPTH, container=container)
+    harness = _harness(strict_audit=True)
+    async with _client(harness) as client:
+        await _startup(harness)
+        victim = asyncio.create_task(_post_approval(client, harness.agent))
+        victim_id = str((await _wait_armed(harness, client))["request_id"])
+
+        request = await _post_settled(harness, client, deep)
+
+        assert not request.done()
+        pending = await client.get("/pending", headers=_auth(harness.ui_ro))
+        assert pending.status_code == 200
+        assert [item["tool_args"] for item in pending.json()["queue"]] == [deep]
+        audit_read = await client.get("/audit", headers=_auth(harness.ui_ro))
+        assert audit_read.status_code == 200
+        assert deep in [
+            event["payload"].get("tool_args")
+            for event in audit_read.json()["events"]
+            if event["event"] == AuditEvent.REQUEST_CREATED
+        ]
+        assert harness.supervisor.healthy is True
+        assert harness.broker.armed_id == victim_id
+
+        await _human_deny(harness, victim_id)
+        victim_body = (await asyncio.wait_for(victim, timeout=5)).json()
+        assert victim_body["decided_by"] == DecidedBy.HUMAN
+        harness.clock.advance(2.0)
+        await harness.broker.on_event(_tick(t=3000, btns=0))
+        await harness.broker.pump()
+        armed = await _wait_armed(harness, client)
+        assert armed["tool_args"] == deep
+        pending = await client.get("/pending", headers=_auth(harness.ui_ro))
+        assert pending.status_code == 200
+        assert pending.json()["armed"]["tool_args"] == deep
+
+        await _human_approve(harness, str(armed["request_id"]))
+        body = (await asyncio.wait_for(request, timeout=5)).json()
+        assert body["verdict"] == Verdict.APPROVED
+        assert body["decided_by"] == DecidedBy.HUMAN
+        assert harness.supervisor.healthy is True

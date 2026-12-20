@@ -59,6 +59,7 @@ RATE_LIMIT = 6
 RATE_WINDOW_S = 60.0
 ARM_DEAD_TIME_S = 2.0
 SHORT_CODE_LEN = 4
+MAX_TOOL_ARGS_DEPTH = 32
 _SHORT_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 _CSRF_COOKIE = "airgap_csrf"
 _CSRF_HEADER = "x-csrf-token"
@@ -142,21 +143,38 @@ def _check_text(value: str) -> str:
 
 
 def _check_json(value: object) -> None:
-    if isinstance(value, str):
-        _check_text(value)
-    elif isinstance(value, float) and not math.isfinite(value):
-        raise ValueError("numbers must be finite")
-    elif isinstance(value, dict):
-        for key, item in value.items():
-            if not isinstance(key, str):
-                raise ValueError("object keys must be strings")
-            _check_text(key)
-            _check_json(item)
-    elif isinstance(value, list):
-        for item in value:
-            _check_json(item)
-    elif value is not None and not isinstance(value, (bool, int, float)):
-        raise ValueError("only JSON values are allowed")
+    """Bound nesting explicitly, with a walk that cannot itself recurse.
+
+    Every later reader of tool_args recurses, and each breaks at a different
+    depth: pydantic-core serialising GET /pending and GET /audit (its guard
+    trips at 99 nested containers on Windows CPython, counted from the
+    response root), the audit canonicaliser (two Python frames per level),
+    the terminal reader's indented dump. Accepted here, a request too deep
+    for any of them faulted the broker later, and Rule 5 sent the armed
+    request home as link_lost. Waiting for this walk's own RecursionError
+    caught only the deepest inputs, so the bound sits far below every reader
+    instead. The top-level object is depth 1; lists count like objects.
+    """
+    stack: list[tuple[object, int]] = [(value, 1)]
+    while stack:
+        item, depth = stack.pop()
+        if isinstance(item, str):
+            _check_text(item)
+        elif isinstance(item, float) and not math.isfinite(item):
+            raise ValueError("numbers must be finite")
+        elif isinstance(item, (dict, list)):
+            if depth > MAX_TOOL_ARGS_DEPTH:
+                raise ValueError("tool_args is nested too deeply")
+            if isinstance(item, list):
+                stack.extend((child, depth + 1) for child in item)
+                continue
+            for key, child in item.items():
+                if not isinstance(key, str):
+                    raise ValueError("object keys must be strings")
+                _check_text(key)
+                stack.append((child, depth + 1))
+        elif item is not None and not isinstance(item, (bool, int, float)):
+            raise ValueError("only JSON values are allowed")
 
 
 class ApprovalIn(BaseModel):
@@ -179,11 +197,8 @@ class ApprovalIn(BaseModel):
     @field_validator("tool_args")
     @classmethod
     def _json_values(cls, value: dict[str, object]) -> dict[str, object]:
-        try:
-            _check_json(value)
-            json.dumps(value, allow_nan=False)
-        except RecursionError:
-            raise ValueError("tool_args is nested too deeply") from None
+        _check_json(value)
+        json.dumps(value, allow_nan=False)
         return value
 
 

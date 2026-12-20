@@ -18,6 +18,7 @@ from sqlalchemy.exc import StatementError
 from test_broker import (
     AGENT_BODY,
     POISONED_BODIES,
+    TOO_DEEP_TOOL_ARGS,
     UI_ORIGIN,
     Harness,
     InlineExecutor,
@@ -25,8 +26,10 @@ from test_broker import (
     _client,
     _human_approve,
     _human_deny,
+    _nested_tool_args,
     _post_approval,
     _post_raw,
+    _post_settled,
     _rule,
     _startup,
     _wait_armed,
@@ -47,7 +50,7 @@ from test_warden import (
 from test_watch import COLLIDING_ARGS, _watcher
 
 import airgap.audit as audit
-from airgap.broker import create_app
+from airgap.broker import MAX_TOOL_ARGS_DEPTH, create_app
 from airgap.models import AuditLog, Request, WardenAssessment, session_factory
 from airgap.models import engine as application_engine
 from airgap.policy import PolicyRule
@@ -1079,6 +1082,7 @@ async def _poisoned_requests_production_chain() -> None:
             "nul_in_tool_args_key",
             "tool_args_lone_surrogate",
             "actor_is_nan",
+            "nul_at_deepest_legal_level",
         ):
             response = await _post_raw(client, POISONED_BODIES[name], harness.agent)
             assert response.status_code == 422, name
@@ -1089,6 +1093,91 @@ async def _poisoned_requests_production_chain() -> None:
     assert body["verdict"] == Verdict.DENIED
     assert body["decided_by"] == DecidedBy.HUMAN
     _assert_audit(harness, expected=SPEC_CONSENT_APPROVE, exact=True)
+
+
+@pytest.mark.parametrize("container", ["object", "array"])
+@pytest.mark.parametrize("depth", TOO_DEEP_TOOL_ARGS)
+def test_tool_args_too_deep_never_reaches_the_production_chain(
+    depth: int, container: str
+) -> None:
+    """97 and 120 broke GET /pending and GET /audit; 480 and 700 broke append().
+
+    Either way the catch-all entered the safe state and the armed request was
+    released as link_lost.
+    """
+    _run(_too_deep_production_chain(depth, container))
+
+
+async def _too_deep_production_chain(depth: int, container: str) -> None:
+    harness = _e2e_harness()
+    async with _client(harness) as client:
+        await _startup(harness)
+        victim = asyncio.create_task(_post_approval(client, harness.agent))
+        victim_id = str((await _wait_armed(harness, client))["request_id"])
+
+        hostile = await _post_settled(
+            harness, client, _nested_tool_args(depth, container=container)
+        )
+
+        assert hostile.done(), "accepted and queued behind the armed request"
+        assert hostile.result().status_code == 422
+        for path in ("/pending", "/audit"):
+            read = await client.get(path, headers=_auth(harness.ui_ro))
+            assert read.status_code == 200, path
+        assert harness.supervisor.healthy is True
+        assert harness.broker.armed_id == victim_id
+        assert not victim.done()
+        await _human_approve(harness, victim_id)
+        body = (await asyncio.wait_for(victim, timeout=5)).json()
+    assert body["verdict"] == Verdict.APPROVED
+    assert body["decided_by"] == DecidedBy.HUMAN
+    assert AuditEvent.SAFE_STATE not in [row.event for row in _stored_audit_rows()]
+    _assert_audit(harness, expected=SPEC_CONSENT_APPROVE, exact=True)
+
+
+def test_deepest_legal_tool_args_round_trips_the_production_chain() -> None:
+    """The bound leaves room: stored, read back, rendered, and human-approved."""
+    _run(_deepest_legal_production_chain())
+
+
+async def _deepest_legal_production_chain() -> None:
+    deep = _nested_tool_args(MAX_TOOL_ARGS_DEPTH)
+    harness = _e2e_harness()
+    async with _client(harness) as client:
+        await _startup(harness)
+        victim = asyncio.create_task(_post_approval(client, harness.agent))
+        victim_id = str((await _wait_armed(harness, client))["request_id"])
+
+        request = await _post_settled(harness, client, deep)
+
+        assert not request.done()
+        for path in ("/pending", "/audit"):
+            read = await client.get(path, headers=_auth(harness.ui_ro))
+            assert read.status_code == 200, path
+        await _human_deny(harness, victim_id)
+        victim_body = (await asyncio.wait_for(victim, timeout=5)).json()
+        assert victim_body["decided_by"] == DecidedBy.HUMAN
+        await _advance(harness, 2.0, armed=False)
+        armed = await _wait_armed(harness, client)
+        watcher, inner = _watcher(harness)
+        try:
+            snapshot = await watcher.tick()
+        finally:
+            await inner.aclose()
+        assert snapshot.tool_args == deep
+        await _human_approve(harness, str(armed["request_id"]))
+        body = (await asyncio.wait_for(request, timeout=5)).json()
+    assert body["verdict"] == Verdict.APPROVED
+    assert body["decided_by"] == DecidedBy.HUMAN
+    [stored] = [
+        row.payload
+        for row in _stored_audit_rows()
+        if row.event == AuditEvent.REQUEST_CREATED
+        and row.request_id == body["request_id"]
+    ]
+    assert stored["tool_args"] == deep
+    assert AuditEvent.SAFE_STATE not in [row.event for row in _stored_audit_rows()]
+    _assert_audit(harness)
 
 
 def test_escaped_warden_reasoning_is_written_through_the_production_chain() -> None:
