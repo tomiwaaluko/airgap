@@ -45,7 +45,13 @@ from airgap.vocab import (
     TonePattern,
     Verdict,
 )
-from airgap.warden import DecisionHistoryEntry, TriageRequest, TriageResult, Warden
+from airgap.warden import (
+    DecisionHistoryEntry,
+    TriageRequest,
+    TriageResult,
+    Warden,
+    recordable_text,
+)
 
 BIND_HOST = "127.0.0.1"
 DEFAULT_EXPIRY_S = 30 * 60
@@ -385,6 +391,9 @@ class Broker:
         the two, because `resolve` can only narrow. In the safe state nothing can
         reach the device, so neither an auto-approve nor an escalation may
         proceed; both are refused as `link_lost`.
+
+        The Warden's words are escaped again before they are audited, so the
+        chain never depends on whoever built the triage result.
         """
         self._audit(
             AuditEvent.REQUEST_CREATED,
@@ -398,8 +407,9 @@ class Broker:
         triage = await self._run_triage(row)
         rule = self._current_rule(row.tool_name)
         resolved = resolve(triage.resolved, rule, self._dial)
-        row.risk_class = triage.assessment.risk_class
-        row.reasoning = triage.assessment.reasoning
+        reasoning = recordable_text(triage.assessment.reasoning)
+        row.risk_class = recordable_text(triage.assessment.risk_class)
+        row.reasoning = reasoning
         if rule is not None:
             row.relay_gated = rule.relay_gated
             row.dwell_s = rule.dwell_s
@@ -409,8 +419,8 @@ class Broker:
             {
                 "proposal": triage.proposal.value,
                 "resolved": resolved.value,
-                "risk_class": triage.assessment.risk_class,
-                "reasoning": triage.assessment.reasoning,
+                "risk_class": row.risk_class,
+                "reasoning": reasoning,
             },
         )
         if triage.proposal is not resolved:
@@ -425,7 +435,7 @@ class Broker:
                 row,
                 Verdict.DENIED,
                 DecidedBy.POLICY,
-                triage.assessment.reasoning,
+                reasoning,
                 audit=True,
             )
             return _approval_out(row)
@@ -441,7 +451,7 @@ class Broker:
                 row,
                 Verdict.APPROVED,
                 DecidedBy.WARDEN_AUTO,
-                triage.assessment.reasoning,
+                reasoning,
                 audit=True,
             )
             await self.supervisor.send(

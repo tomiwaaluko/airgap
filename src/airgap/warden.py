@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import math
+import re
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -26,6 +28,7 @@ DEFAULT_MODEL = "claude-sonnet-4-20250514"
 MAX_TOOL_ROUNDS = 8
 _VALID_RISK = frozenset({"low", "medium", "high", "blocked"})
 _FALLBACK_REASONING = "warden output unusable; escalating"
+_UNRECORDABLE = re.compile("[\x00\ud800-\udfff]")
 
 _SYSTEM_PROMPT = (
     "You are Airgap's Warden. You triage an irreversible action an actor "
@@ -211,9 +214,7 @@ class Warden:
                         dial=dial,
                         history=history,
                     )
-                    tool_calls.append(
-                        {"name": name, "input": tool_input, "output": output}
-                    )
+                    tool_calls.append(_recorded_call(name, tool_input, output))
                     results.append(
                         {
                             "type": "tool_result",
@@ -274,12 +275,14 @@ class Warden:
         )
         assessment = WardenAssessment(
             request_id=request.request_id,
-            model=model_id,
+            model=recordable_text(model_id),
             risk_class=_risk_class(payload.get("risk_class")),
             reversible=_as_bool(payload.get("reversible"), False),
-            blast_radius=_as_str(payload.get("blast_radius"), "unknown"),
+            blast_radius=recordable_text(
+                _as_str(payload.get("blast_radius"), "unknown")
+            ),
             injection_suspected=_as_bool(payload.get("injection_suspected"), False),
-            reasoning=reasoning,
+            reasoning=recordable_text(reasoning),
             tool_calls=tool_calls,
             latency_ms=latency_ms,
             created_at=datetime.now(UTC),
@@ -453,6 +456,49 @@ def _as_str(value: object, default: str) -> str:
     if isinstance(value, str) and value:
         return value
     return default
+
+
+def recordable_text(value: str) -> str:
+    """Escape what PostgreSQL text and jsonb refuse, rather than deleting it.
+
+    A NUL or a lone surrogate from the model made the audit append raise, and
+    a raising audit is a broker fault: Rule 5 then released every other caller
+    as link_lost. The escape keeps what the model emitted readable.
+    """
+    return _UNRECORDABLE.sub(_escape_unrecordable, value)
+
+
+def _escape_unrecordable(match: re.Match[str]) -> str:
+    code = ord(match.group())
+    return f"\\x{code:02x}" if code < 0x100 else f"\\u{code:04x}"
+
+
+def _recorded_call(
+    name: str, tool_input: dict[str, object], output: object
+) -> dict[str, object]:
+    """Escaped while triage can still fail closed: input too deep raises here."""
+    return {
+        "name": recordable_text(name),
+        "input": _recordable_json(tool_input),
+        "output": _recordable_json(output),
+    }
+
+
+def _recordable_json(value: object) -> object:
+    if isinstance(value, str):
+        return recordable_text(value)
+    if value is None or isinstance(value, (bool, int)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else str(value)
+    if isinstance(value, Mapping):
+        return {
+            recordable_text(str(key)): _recordable_json(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_recordable_json(item) for item in value]
+    return recordable_text(str(value))
 
 
 def _risk_class(value: object) -> str:

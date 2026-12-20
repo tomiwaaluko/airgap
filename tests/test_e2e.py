@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import secrets
 from collections.abc import Awaitable, Callable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -13,7 +14,9 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from sqlalchemy import select, text
+from sqlalchemy.exc import StatementError
 from test_broker import (
+    AGENT_BODY,
     POISONED_BODIES,
     UI_ORIGIN,
     Harness,
@@ -32,17 +35,27 @@ from test_broker import (
 from test_mcp_server import TOOL_ARGS, _mcp_against_http, _text
 from test_seed_demo import ROOT, _seed_test_url
 from test_supervisor import Clock
+from test_warden import (
+    UNRECORDABLE,
+    RecordingSession,
+    ScriptedClient,
+    _proposal_json,
+    _request,
+    _text_message,
+    _tool_use,
+)
 from test_watch import COLLIDING_ARGS, _watcher
 
 import airgap.audit as audit
 from airgap.broker import create_app
-from airgap.models import AuditLog, session_factory
+from airgap.models import AuditLog, Request, WardenAssessment, session_factory
 from airgap.models import engine as application_engine
 from airgap.policy import PolicyRule
 from airgap.protocol import Ack, BootEvent, ButtonEvent, TickEvent
 from airgap.supervisor import Supervisor
 from airgap.transport import MockTransport
 from airgap.vocab import AuditEvent, DecidedBy, PolicyAction, Verdict
+from airgap.warden import Warden
 
 GENESIS_HASH = "0" * 64
 MISMATCHED_REQ = "deadbeef"
@@ -217,11 +230,12 @@ def _create_app(
     expiry_s: float,
     dial: int,
     host_loop: bool,
+    warden: Warden | None = None,
 ) -> tuple[Any, Supervisor]:
     supervisor = Supervisor(transport, clock=clock)
     app = create_app(
         supervisor=supervisor,
-        warden=_warden(action, risk_class=risk_class),
+        warden=warden or _warden(action, risk_class=risk_class),
         on_audit=on_audit,
         clock=clock,
         policies=policies,
@@ -243,6 +257,7 @@ def _e2e_harness(
     expiry_s: float = 30 * 60,
     dial: int = 0,
     host_loop: bool = False,
+    warden: Warden | None = None,
 ) -> E2EHarness:
     clock = Clock()
     transport = MockTransport()
@@ -267,6 +282,7 @@ def _e2e_harness(
         expiry_s=expiry_s,
         dial=dial,
         host_loop=host_loop,
+        warden=warden,
     )
     return E2EHarness(
         app=app,
@@ -1073,3 +1089,117 @@ async def _poisoned_requests_production_chain() -> None:
     assert body["verdict"] == Verdict.DENIED
     assert body["decided_by"] == DecidedBy.HUMAN
     _assert_audit(harness, expected=SPEC_CONSENT_APPROVE, exact=True)
+
+
+def test_escaped_warden_reasoning_is_written_through_the_production_chain() -> None:
+    """The real jsonb cast and hash accept what the Warden escaped.
+
+    pg8000 leaves its connection unusable after the client-side encode
+    error a lone surrogate causes, so the pool is dropped before the run.
+    """
+    _run(_escaped_reasoning_production_chain())
+
+
+async def _escaped_reasoning_production_chain() -> None:
+    raw = "surrogate \ud800 nul \x00 kept: esc \x1b[2J bell \x07 lf \n tab \t \u00e9"
+    escaped = (
+        "surrogate \\ud800 nul \\x00 kept: esc \x1b[2J bell \x07 lf \n tab \t \u00e9"
+    )
+    for unrecordable in UNRECORDABLE.values():
+        with pytest.raises((UnicodeEncodeError, StatementError)):
+            audit.append(
+                AuditEvent.WARDEN_VERDICT, None, {"reasoning": unrecordable[0]}
+            )
+    application_engine().dispose()
+    assert _stored_audit_rows() == []
+
+    warden = Warden(
+        ScriptedClient(
+            [
+                _text_message(_proposal_json("escalate")),
+                _text_message(_proposal_json("block", reasoning=raw)),
+            ]
+        ),
+        RecordingSession(),
+    )
+    harness = _e2e_harness(warden=warden)
+    async with _client(harness) as client:
+        await _startup(harness)
+        victim = asyncio.create_task(_post_approval(client, harness.agent))
+        victim_id = str((await _wait_armed(harness, client))["request_id"])
+
+        response = await _post_approval(
+            client, harness.agent, {**AGENT_BODY, "tool_name": "db.wipe"}
+        )
+
+        assert response.status_code == 200
+        body = response.json()
+        assert body["verdict"] == Verdict.DENIED
+        assert body["decided_by"] == DecidedBy.POLICY
+        assert body["reason"] == escaped
+        assert harness.supervisor.healthy is True
+        assert harness.broker.armed_id == victim_id
+        assert not victim.done()
+        await _human_deny(harness, victim_id)
+        assert (await victim).json()["decided_by"] == DecidedBy.HUMAN
+
+    _assert_audit(harness)
+    stored = {
+        row.event: row.payload
+        for row in _stored_audit_rows()
+        if row.request_id == body["request_id"]
+    }
+    assert stored[AuditEvent.WARDEN_VERDICT]["reasoning"] == escaped
+    assert stored[AuditEvent.RESOLVED]["reason"] == escaped
+
+
+def test_escaped_warden_assessment_is_storable_in_postgres() -> None:
+    """warden_assessments is text and jsonb too, and add() runs during triage."""
+    raw = "bad \ud800 \x00 text"
+    escaped = "bad \\ud800 \\x00 text"
+    request_id = secrets.token_hex(4)
+    client = ScriptedClient(
+        [
+            _tool_use(raw, {raw: [raw]}),
+            _text_message(
+                _proposal_json("escalate", blast_radius=raw, reasoning=raw),
+                model=raw,
+            ),
+        ]
+    )
+    with session_factory()() as session:
+        session.add(
+            Request(
+                id=request_id,
+                actor="claude-code/session-4f2a",
+                tool_name="db.drop_table",
+                tool_args={},
+                justification="cleanup stale rows",
+                risk_class="medium",
+            )
+        )
+        session.flush()
+        result = Warden(client, session).triage(_request(request_id=request_id), dial=0)
+        session.flush()
+        stored = session.execute(
+            select(
+                WardenAssessment.model,
+                WardenAssessment.blast_radius,
+                WardenAssessment.reasoning,
+                WardenAssessment.tool_calls,
+            ).where(WardenAssessment.id == result.assessment.id)
+        ).one()
+        session.rollback()
+
+    assert tuple(stored) == (
+        escaped,
+        escaped,
+        escaped,
+        [
+            {
+                "name": escaped,
+                "input": {escaped: [escaped]},
+                "output": {"error": "unknown tool", "name": escaped},
+            }
+        ],
+    )

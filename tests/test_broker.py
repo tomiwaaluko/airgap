@@ -13,7 +13,14 @@ from typing import Any, cast
 import pytest
 from httpx import ASGITransport, AsyncClient
 from test_supervisor import AutoAckTransport, Clock, StallingTransport
-from test_warden import RecordingSession, StubMessage, _proposal_json, _text_message
+from test_warden import (
+    UNRECORDABLE,
+    RecordingSession,
+    ScriptedClient,
+    StubMessage,
+    _proposal_json,
+    _text_message,
+)
 
 from airgap.broker import (
     BIND_HOST,
@@ -1675,3 +1682,118 @@ async def _block_saved_during_triage() -> None:
         and p.get("verdict") == Verdict.APPROVED
     ]
     assert _frames(harness.transport)[before:] == []
+
+
+WARDEN_PATHS: dict[str, tuple[str, str, tuple[PolicyRule, ...], PolicyAction]] = {
+    "block": ("block", "db.wipe", (), PolicyAction.BLOCK),
+    "auto_approve": (
+        "auto_approve",
+        "file.read",
+        (_rule(PolicyAction.AUTO_APPROVE, pattern="file.read"),),
+        PolicyAction.AUTO_APPROVE,
+    ),
+    "escalate": ("escalate", "db.truncate_table", (), PolicyAction.ESCALATE),
+    "relay_gated_auto_approve": (
+        "auto_approve",
+        "pump.start",
+        (_rule(PolicyAction.AUTO_APPROVE, pattern="pump.start", relay_gated=True),),
+        PolicyAction.ESCALATE,
+    ),
+}
+
+
+def _warden_verdicts(harness: Harness, *, besides: str) -> list[dict[str, object]]:
+    return [
+        cast(dict[str, object], payload)
+        for event, request_id, payload in harness.audits
+        if event == AuditEvent.WARDEN_VERDICT and request_id != besides
+    ]
+
+
+@pytest.mark.parametrize("path", sorted(WARDEN_PATHS))
+@pytest.mark.parametrize("vector", sorted(UNRECORDABLE))
+def test_unrecordable_warden_reasoning_cannot_take_the_broker_down(
+    vector: str, path: str
+) -> None:
+    """One model output with a lone surrogate or NUL sent every caller home."""
+    _run(_unrecordable_warden_reasoning(vector, path))
+
+
+async def _unrecordable_warden_reasoning(vector: str, path: str) -> None:
+    raw, escaped = UNRECORDABLE[vector]
+    proposal, tool_name, policies, expected = WARDEN_PATHS[path]
+    warden = Warden(
+        ScriptedClient(
+            [
+                _text_message(_proposal_json("escalate")),
+                _text_message(
+                    _proposal_json(proposal, risk_class="low", reasoning=raw)
+                ),
+            ]
+        ),
+        RecordingSession(),
+    )
+    harness = _harness(warden=warden, policies=policies, strict_audit=True)
+    async with _client(harness) as client:
+        await _startup(harness)
+        victim = asyncio.create_task(_post_approval(client, harness.agent))
+        victim_id = str((await _wait_armed(harness, client))["request_id"])
+
+        request = asyncio.create_task(
+            _post_approval(
+                client, harness.agent, {**AGENT_BODY, "tool_name": tool_name}
+            )
+        )
+        await _wait_for(
+            lambda: request.done() or bool(_warden_verdicts(harness, besides=victim_id))
+        )
+
+        assert harness.supervisor.healthy is True
+        assert not [e for e, _, _ in harness.audits if e == AuditEvent.SAFE_STATE]
+        assert harness.broker.armed_id == victim_id
+        assert not victim.done()
+        [verdict] = _warden_verdicts(harness, besides=victim_id)
+        assert verdict["reasoning"] == escaped
+        assert verdict["resolved"] == expected
+        if expected is PolicyAction.ESCALATE:
+            await _wait_for(lambda: bool(harness.broker.pending_payload()["queue"]))
+            assert not request.done()
+            pending = await client.get("/pending", headers=_auth(harness.ui_ro))
+            assert pending.status_code == 200
+            assert [item["reasoning"] for item in pending.json()["queue"]] == [escaped]
+        else:
+            response = await request
+            assert response.status_code == 200
+            body = response.json()
+            assert body["reason"] == escaped
+            assert body["approved"] is (expected is PolicyAction.AUTO_APPROVE)
+            assert body["decided_by"] == (
+                DecidedBy.WARDEN_AUTO
+                if expected is PolicyAction.AUTO_APPROVE
+                else DecidedBy.POLICY
+            )
+
+        await _human_deny(harness, victim_id)
+        victim_body = (await victim).json()
+        assert victim_body["verdict"] == Verdict.DENIED
+        assert victim_body["decided_by"] == DecidedBy.HUMAN
+
+        if expected is PolicyAction.ESCALATE:
+            harness.clock.advance(2.0)
+            await harness.broker.on_event(_tick(t=30_000, btns=0))
+            await harness.broker.pump()
+            request_id = str((await _wait_armed(harness, client))["request_id"])
+            await _human_deny(harness, request_id)
+            body = (await request).json()
+            assert body["verdict"] == Verdict.DENIED
+            assert body["decided_by"] == DecidedBy.HUMAN
+
+        assert harness.supervisor.healthy is True
+        assert _relay_close_frames(harness) == []
+        assert not [
+            payload
+            for event, _, payload in harness.audits
+            if event == AuditEvent.RESOLVED
+            and isinstance(payload, dict)
+            and payload.get("verdict") == Verdict.LINK_LOST
+        ]
