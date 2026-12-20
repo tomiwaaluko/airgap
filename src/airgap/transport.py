@@ -36,6 +36,8 @@ class Transport(Protocol):
 
     def lines_before_ack(self, command_id: int) -> int | None: ...
 
+    def acks_arrived(self) -> int: ...
+
     def close(self) -> None: ...
 
 
@@ -47,17 +49,20 @@ class _AckPlaces:
     same lines as they are read can then tell whether an event came before or
     after an ack without trusting either clock. Only recent acks are kept: a
     caller asks right after its own write returns, so an old one is never
-    wanted, and one evicted reads as unknown, which proves nothing.
+    wanted, and one evicted reads as unknown, which proves nothing. Every ack
+    is counted, though, whatever its id and whether or not a write took it.
     """
 
     def __init__(self) -> None:
         self.lines = 0
+        self.acks = 0
         self._acks: deque[tuple[int, int]] = deque(maxlen=_ACKS_PLACED)
 
     def line(self) -> None:
         self.lines += 1
 
     def ack(self, command_id: int) -> None:
+        self.acks += 1
         self._acks.append((command_id, self.lines))
 
     def lines_before(self, command_id: int) -> int | None:
@@ -194,6 +199,15 @@ class SerialTransport:
         """
         return self._ack_places.lines_before(command_id)
 
+    def acks_arrived(self) -> int:
+        """Ack lines taken off the port so far, whether a write took them or not.
+
+        The device acks every frame once, so a caller counting its own writes
+        can tell whether any ack is still owed, whatever ids the acks carry.
+        Like `newest_tick_t`, this reads nothing from the port.
+        """
+        return self._ack_places.acks
+
     def close(self) -> None:
         self._closed = True
         self._serial.close()
@@ -274,6 +288,10 @@ class MockTransport:
     def lines_before_ack(self, command_id: int) -> int | None:
         """Script order is wire order: a line arrives when it is consumed."""
         return self._ack_places.lines_before(command_id)
+
+    def acks_arrived(self) -> int:
+        """A scripted ack arrives when consumed, matched to a write or not."""
+        return self._ack_places.acks
 
     def close(self) -> None:
         self._closed = True

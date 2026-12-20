@@ -50,6 +50,7 @@ class AutoAckTransport:
         self.timeout_on_relay = False
         self.ticks_arrived = 0
         self.newest_t: int | None = None
+        self.acks = 0
 
     @property
     def connected(self) -> bool:
@@ -60,6 +61,7 @@ class AutoAckTransport:
         self.writes.append(frame)
         if self.timeout_on_relay and payload.get("cmd") == "relay":
             raise AckTimeout(f"command {payload['id']} was not acknowledged")
+        self.acks += 1
         return Ack(int(payload["id"]), True)
 
     async def read_lines(self) -> AsyncIterator[bytes]:
@@ -75,6 +77,14 @@ class AutoAckTransport:
     def lines_before_ack(self, command_id: int) -> int | None:
         """No device line is modelled, so no ack can be placed among them."""
         return None
+
+    def acks_arrived(self) -> int:
+        """Counts the acks this class returns; an override returning its own does not.
+
+        Undercounting only leaves an ack looking owed, which keeps pings from
+        vouching and never lets one vouch.
+        """
+        return self.acks
 
     def close(self) -> None:
         self._closed = True

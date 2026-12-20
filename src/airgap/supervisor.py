@@ -134,6 +134,7 @@ class Supervisor:
         self._pings: list[_AckedWrite] = []
         self._last_ping_at: float | None = None
         self._writes_in_flight = 0
+        self._frames_written = 0
         self._late_ids: set[int] = set()
         self._approve: ButtonEvent | None = None
         self._approve_seq = 0
@@ -518,13 +519,20 @@ class Supervisor:
         return len(self._sent_relay) >= 1
 
     async def _write(self, cmd: Command, generation: int) -> Ack:
-        """Read the clock before the frame goes out: an ack cannot precede it."""
+        """Read the clock before the frame goes out: an ack cannot precede it.
+
+        A ping also notes then whether any earlier frame's ack is still owed,
+        because one that is could come back under the ping's id.
+        """
         if isinstance(cmd, ArmCommand) and cmd.req == self._armed:
             self._note_arm_sent()
+        frame = encode(cmd)
         written_at = self._clock()
+        nothing_owed = isinstance(cmd, PingCommand) and self._nothing_owed()
+        self._frames_written += 1
         self._writes_in_flight += 1
         try:
-            ack = await self._transport.write(encode(cmd))
+            ack = await self._transport.write(frame)
         except AckTimeout:
             self._late_ids.add(cmd.id)
             if isinstance(cmd, RelayCommand) and not self._entering_safe:
@@ -544,8 +552,20 @@ class Supervisor:
             self._sent_lcd.append(now)
         elif isinstance(cmd, RelayCommand) and cmd.closed is True:
             self._sent_relay.append(now)
-        await self._after_write(cmd, ack, generation, written_at)
+        await self._after_write(cmd, ack, generation, written_at, nothing_owed)
         return ack
+
+    def _nothing_owed(self) -> bool:
+        """Every frame written so far has had an ack come back, under some id.
+
+        The device acks each frame exactly once, so this is a count, and a
+        rewritten id changes which frame an ack seems to answer, not how many
+        have come back. When none is owed, any ack that arrives afterwards
+        answers a frame written afterwards. A late ack is owed until it lands,
+        and one that never lands stays owed: the host cannot tell it from one
+        still on its way.
+        """
+        return self._transport.acks_arrived() == self._frames_written
 
     def _note_arm_sent(self) -> None:
         """Keep the first write of `arm` R, acked or not, for condition 5.
@@ -558,18 +578,28 @@ class Supervisor:
             self._arm_sent_at = self._clock()
 
     def _note_ping(
-        self, cmd: PingCommand, ack: Ack, generation: int, written_at: float
+        self,
+        cmd: PingCommand,
+        ack: Ack,
+        generation: int,
+        written_at: float,
+        nothing_owed: bool,
     ) -> None:
         """Keep a ping only if it was this arm's and its ack can be placed.
 
         Only an ack inside the deadline gets here; a late one raised instead,
-        so it never vouches. Acks are matched on id alone (spec/01), so once
-        any command's ack under an id was late, that ack may still be on its
-        way and could be taken for this one's: such an id never vouches. Pings
-        30 s old can never vouch again and go.
+        so it never vouches. Acks are matched on id alone (spec/01), so an ack
+        still owed when the ping was written, sent before the ping, may come
+        back under the ping's id, rewritten in transit, and be taken for the
+        ping's own (D1). So a ping vouches only if no ack was owed when it was
+        written. That holds across arms: a late ack from before the arm can
+        pass for the arm's, leaving the arm's own owed. And once any command's
+        ack under an id was late, that id never vouches either. Pings 30 s old
+        can never vouch again and go.
         """
         if (
             not ack.ok
+            or not nothing_owed
             or cmd.id in self._late_ids
             or generation != self._arm_generation
             or self._armed is None
@@ -624,10 +654,15 @@ class Supervisor:
             _log.info("ping ack missed its deadline; it vouches for no press")
 
     async def _after_write(
-        self, cmd: Command, ack: Ack, generation: int, written_at: float
+        self,
+        cmd: Command,
+        ack: Ack,
+        generation: int,
+        written_at: float,
+        nothing_owed: bool,
     ) -> None:
         if isinstance(cmd, PingCommand):
-            self._note_ping(cmd, ack, generation, written_at)
+            self._note_ping(cmd, ack, generation, written_at, nothing_owed)
             return
         if isinstance(cmd, ArmCommand) and ack.ok and cmd.req == self._armed:
             self._seq += 1
@@ -834,7 +869,8 @@ class Supervisor:
         100 ms is the device's deadline for acking a command, not a limit on
         how late an event may arrive, so it vouches for no press. A ping acked
         after the press says nothing about it, and one whose ack missed that
-        deadline is never kept, so a slow line refuses rather than approves.
+        deadline, or that was written while any ack was still owed, is never
+        kept, so a slow line refuses rather than approves.
 
         Device time stays out of the bound; DESIGN F11 makes it diagnostic.
         Subtracting it let a device clock faster than the drift allowed for,

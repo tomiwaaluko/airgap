@@ -216,6 +216,38 @@ def test_mock_places_each_ack_in_script_order() -> None:
     assert transport.lines_before_ack(2) is None
 
 
+def test_serial_counts_every_ack_taken_off_the_port_matched_or_not() -> None:
+    """An ack no write took still came back, whatever id it carries."""
+    serial = _FakeSerial(
+        [_TICK_1000, b'{"id":7,"ok":true}\n', b'{"id":1,"ok":true}\n' + _TICK_2000]
+    )
+    transport = SerialTransport("COM_TEST", serial_factory=lambda **_: serial)
+
+    assert transport.acks_arrived() == 0
+    assert asyncio.run(transport.write(b'{"id":1,"cmd":"ping"}\n')) == Ack(1, True)
+
+    assert transport.acks_arrived() == 2
+
+
+def test_mock_counts_a_scripted_ack_when_it_arrives_matched_or_not() -> None:
+    transport = MockTransport(
+        [
+            b'{"id":7,"ok":true}\n',
+            _TICK_1000,
+            b'{"id":1,"ok":true}\n',
+            b'{"id":9,"ok":false,"err":"busy"}\n',
+        ]
+    )
+
+    assert transport.acks_arrived() == 0
+    assert asyncio.run(transport.write(b'{"id":1,"cmd":"ping"}\n')) == Ack(1, True)
+    assert transport.acks_arrived() == 2
+
+    asyncio.run(_collect(transport.read_lines()))
+
+    assert transport.acks_arrived() == 3
+
+
 def _collect_lines(lines: list[bytes]) -> list[Ack | BootEvent | TickEvent | None]:
     from airgap.protocol import decode
 
