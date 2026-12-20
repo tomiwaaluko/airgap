@@ -1,4 +1,9 @@
-"""Seed demo policies and a decision history Postgres can actually serve."""
+"""Seed demo policies and a decision history Postgres can actually serve.
+
+spec/05: `decided_by=human` is written only by the Supervisor after the Rule 4
+interlock. A seed has no device and no press, so it writes only verdicts the
+host produces on its own, and no device-originated audit events at all.
+"""
 
 from __future__ import annotations
 
@@ -73,6 +78,7 @@ class RequestSeed:
     tool_args: dict[str, object]
     justification: str
     risk_class: str
+    proposal: PolicyAction
     verdict: Verdict
     decided_by: DecidedBy
     reason: str
@@ -84,6 +90,18 @@ class RequestSeed:
     audit: tuple[AuditEvent, ...]
 
 
+SYNTHETIC_REASON_PREFIX = "seed_demo synthetic history: "
+FORBIDDEN_SEED_EVENTS: frozenset[AuditEvent] = frozenset(
+    {
+        AuditEvent.ARMED,
+        AuditEvent.BUTTON,
+        AuditEvent.RELAY_CLOSED,
+        AuditEvent.RELAY_OPENED,
+        AuditEvent.LEASE_EXPIRED,
+        AuditEvent.SAFE_STATE,
+    }
+)
+
 DEMO_REQUESTS: tuple[RequestSeed, ...] = (
     RequestSeed(
         id=_FIRST_REQUEST_ID,
@@ -93,19 +111,18 @@ DEMO_REQUESTS: tuple[RequestSeed, ...] = (
         tool_args={"table": "users_backup"},
         justification="cleaning up staging",
         risk_class="high",
-        verdict=Verdict.APPROVED,
-        decided_by=DecidedBy.HUMAN,
-        reason="operator approved destructive DDL on staging",
+        proposal=PolicyAction.BLOCK,
+        verdict=Verdict.DENIED,
+        decided_by=DecidedBy.POLICY,
+        reason=SYNTHETIC_REASON_PREFIX + "Warden proposed block; policy kept it",
         dial_at_decision=8,
-        latency_ms=41904,
+        latency_ms=2210,
         blast_radius="412 rows",
         reversible=False,
-        warden_reasoning="DROP TABLE is irreversible; escalate to a human.",
+        warden_reasoning="DROP TABLE on a table still referenced by a view; block.",
         audit=(
             AuditEvent.REQUEST_CREATED,
             AuditEvent.WARDEN_VERDICT,
-            AuditEvent.ARMED,
-            AuditEvent.BUTTON,
             AuditEvent.RESOLVED,
         ),
     ),
@@ -117,9 +134,10 @@ DEMO_REQUESTS: tuple[RequestSeed, ...] = (
         tool_args={"table": "audit_archive"},
         justification="disk was full",
         risk_class="high",
-        verdict=Verdict.DENIED,
-        decided_by=DecidedBy.HUMAN,
-        reason="user declined destructive DDL",
+        proposal=PolicyAction.ESCALATE,
+        verdict=Verdict.LINK_LOST,
+        decided_by=DecidedBy.SYSTEM,
+        reason=SYNTHETIC_REASON_PREFIX + "link lost before anyone answered",
         dial_at_decision=7,
         latency_ms=22110,
         blast_radius="unknown row count",
@@ -128,8 +146,6 @@ DEMO_REQUESTS: tuple[RequestSeed, ...] = (
         audit=(
             AuditEvent.REQUEST_CREATED,
             AuditEvent.WARDEN_VERDICT,
-            AuditEvent.ARMED,
-            AuditEvent.BUTTON,
             AuditEvent.RESOLVED,
         ),
     ),
@@ -141,9 +157,10 @@ DEMO_REQUESTS: tuple[RequestSeed, ...] = (
         tool_args={"table": "tmp_import"},
         justification="finished a one-off import",
         risk_class="high",
+        proposal=PolicyAction.ESCALATE,
         verdict=Verdict.EXPIRED,
         decided_by=DecidedBy.SYSTEM,
-        reason="request expired",
+        reason=SYNTHETIC_REASON_PREFIX + "request expired",
         dial_at_decision=6,
         latency_ms=1_800_000,
         blast_radius="staging import",
@@ -152,7 +169,6 @@ DEMO_REQUESTS: tuple[RequestSeed, ...] = (
         audit=(
             AuditEvent.REQUEST_CREATED,
             AuditEvent.WARDEN_VERDICT,
-            AuditEvent.ARMED,
             AuditEvent.RESOLVED,
         ),
     ),
@@ -164,9 +180,10 @@ DEMO_REQUESTS: tuple[RequestSeed, ...] = (
         tool_args={"command": "rm -rf /"},
         justification="cleanup",
         risk_class="blocked",
+        proposal=PolicyAction.ESCALATE,
         verdict=Verdict.DENIED,
         decided_by=DecidedBy.POLICY,
-        reason="policy action is block",
+        reason=SYNTHETIC_REASON_PREFIX + "policy action is block",
         dial_at_decision=3,
         latency_ms=840,
         blast_radius="host filesystem",
@@ -187,9 +204,10 @@ DEMO_REQUESTS: tuple[RequestSeed, ...] = (
         tool_args={"circuit": "bench-lamp"},
         justification="live enforcement-mode check after bring-up",
         risk_class="medium",
-        verdict=Verdict.APPROVED,
-        decided_by=DecidedBy.HUMAN,
-        reason="operator approved the dwell window",
+        proposal=PolicyAction.ESCALATE,
+        verdict=Verdict.DENIED,
+        decided_by=DecidedBy.SYSTEM,
+        reason=SYNTHETIC_REASON_PREFIX + "device_reset",
         dial_at_decision=4,
         latency_ms=15320,
         blast_radius="bench lamp only",
@@ -198,11 +216,7 @@ DEMO_REQUESTS: tuple[RequestSeed, ...] = (
         audit=(
             AuditEvent.REQUEST_CREATED,
             AuditEvent.WARDEN_VERDICT,
-            AuditEvent.ARMED,
-            AuditEvent.BUTTON,
             AuditEvent.RESOLVED,
-            AuditEvent.RELAY_CLOSED,
-            AuditEvent.RELAY_OPENED,
         ),
     ),
 )
@@ -296,30 +310,34 @@ def _insert_request(session: Session, spec: RequestSeed) -> None:
 
 
 def _audit_request(spec: RequestSeed) -> None:
-    payloads: dict[AuditEvent, object] = {
+    resolved = (
+        PolicyAction.BLOCK
+        if AuditEvent.POLICY_OVERRIDE in spec.audit
+        else spec.proposal
+    )
+    payloads: dict[AuditEvent, dict[str, object]] = {
         AuditEvent.REQUEST_CREATED: {
             "actor": spec.actor,
             "tool_name": spec.tool_name,
             "tool_args": spec.tool_args,
         },
         AuditEvent.WARDEN_VERDICT: {
-            "proposal": PolicyAction.ESCALATE.value,
+            "proposal": spec.proposal.value,
+            "resolved": resolved.value,
             "risk_class": spec.risk_class,
         },
-        AuditEvent.POLICY_OVERRIDE: {"action": PolicyAction.BLOCK.value},
-        AuditEvent.ARMED: {"req": spec.id},
-        AuditEvent.BUTTON: {
-            "which": "approve" if spec.verdict is Verdict.APPROVED else "deny"
+        AuditEvent.POLICY_OVERRIDE: {
+            "from": spec.proposal.value,
+            "to": PolicyAction.BLOCK.value,
         },
         AuditEvent.RESOLVED: {
             "verdict": spec.verdict.value,
             "decided_by": spec.decided_by.value,
+            "reason": spec.reason,
         },
-        AuditEvent.RELAY_CLOSED: {"req": spec.id},
-        AuditEvent.RELAY_OPENED: {"req": spec.id},
     }
     for event in spec.audit:
-        append(event, spec.id, payloads[event])
+        append(event, spec.id, {**payloads[event], "synthetic": True})
 
 
 def seed(session: Session, *, now: datetime | None = None) -> bool:

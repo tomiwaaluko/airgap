@@ -17,11 +17,11 @@ from sqlalchemy import select, text
 from sqlalchemy.engine import Engine
 
 from airgap.broker import Broker
-from airgap.models import Policy, Request, database_url, session_factory
+from airgap.models import AuditLog, Policy, Request, database_url, session_factory
 from airgap.models import engine as application_engine
 from airgap.supervisor import Supervisor
 from airgap.transport import MockTransport
-from airgap.vocab import PolicyAction, Verdict
+from airgap.vocab import AuditEvent, DecidedBy, PolicyAction, Verdict
 from airgap.warden import TriageRequest, Warden
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -87,7 +87,49 @@ def test_history_constants_include_known_tool() -> None:
         if row.tool_name == seed_demo.HISTORY_TOOL_NAME
     ]
     assert len(matching) >= 2
-    assert {row.verdict for row in matching} >= {Verdict.APPROVED, Verdict.DENIED}
+    assert {row.verdict for row in matching} >= {Verdict.DENIED, Verdict.EXPIRED}
+
+
+_HOST_ONLY_VERDICTS = {
+    (Verdict.DENIED, DecidedBy.POLICY),
+    (Verdict.EXPIRED, DecidedBy.SYSTEM),
+    (Verdict.LINK_LOST, DecidedBy.SYSTEM),
+    (Verdict.DENIED, DecidedBy.SYSTEM),
+}
+
+
+def test_seed_never_forges_a_human_decision_or_a_device_event() -> None:
+    """spec/05: only the Supervisor writes `human`, and a seed has no button."""
+    for row in seed_demo.DEMO_REQUESTS:
+        assert row.decided_by is not DecidedBy.HUMAN, row.id
+        assert (row.verdict, row.decided_by) in _HOST_ONLY_VERDICTS, row.id
+        assert row.reason.startswith(seed_demo.SYNTHETIC_REASON_PREFIX), row.id
+        assert not set(row.audit) & seed_demo.FORBIDDEN_SEED_EVENTS, row.id
+        assert AuditEvent.BUTTON not in row.audit
+
+
+def test_policy_rules_from_rows_keeps_the_stored_dwell_s() -> None:
+    rows = [
+        seed_demo.PolicySeed(
+            tool_pattern="pump.start",
+            min_dial=0,
+            action=PolicyAction.ESCALATE,
+            relay_gated=True,
+            dwell_s=15,
+        )
+    ]
+    rules = run_broker.policy_rules_from_rows(rows)
+    assert rules[0].dwell_s == 15
+    broker = Broker(
+        Supervisor(MockTransport()),
+        Warden(_StubClient(), _StubSession()),
+        on_audit=lambda *_a: None,
+        clock=lambda: 0.0,
+        policies=rules,
+    )
+    listed = broker.policies_payload()["policies"]
+    assert isinstance(listed, list)
+    assert listed[0]["dwell_s"] == 15
 
 
 def test_demo_dsn_is_not_used_as_test_database() -> None:
@@ -172,9 +214,10 @@ def test_loader_feeds_broker_history_and_warden_search() -> None:
     ]
     assert drop
     assert {entry.verdict for entry in drop} >= {
-        Verdict.APPROVED.value,
         Verdict.DENIED.value,
+        Verdict.EXPIRED.value,
     }
+    assert all(entry.decided_by != DecidedBy.HUMAN.value for entry in history)
     pump = store.get("d15a0005")
     assert pump is not None
     assert pump.relay_gated is True
@@ -321,9 +364,22 @@ def test_seed_makes_search_decision_history_return_rows(
         history = seed_demo.history_for_tool(session, seed_demo.HISTORY_TOOL_NAME)
         assert history
         assert {entry.verdict for entry in history} >= {
-            Verdict.APPROVED.value,
             Verdict.DENIED.value,
+            Verdict.EXPIRED.value,
         }
+        assert not list(
+            session.scalars(
+                select(Request).where(Request.decided_by == DecidedBy.HUMAN.value)
+            )
+        )
+        audit_rows = list(session.scalars(select(AuditLog)))
+        assert audit_rows
+        events = {row.event for row in audit_rows}
+        assert not events & {event.value for event in seed_demo.FORBIDDEN_SEED_EVENTS}
+        assert all(
+            isinstance(row.payload, dict) and row.payload.get("synthetic") is True
+            for row in audit_rows
+        )
         patterns = set(session.scalars(select(Policy.tool_pattern)))
         assert "db.drop_*" in patterns
         assert "pump.start" in patterns
