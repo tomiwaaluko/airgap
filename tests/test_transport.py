@@ -118,11 +118,11 @@ _BOOT = b'{"ev":"boot","fw":"1.0.0","t":12}\n'
 
 def test_serial_poll_counts_ticks_and_leaves_every_line_for_the_reader() -> None:
     serial = _FakeSerial(
-        [_TICK_1000 + b"garbage\n" + _BOOT + b'{"id":1,"ok":true}\n' + _TICK_2000]
+        [_TICK_1000 + b"garbage\n" + _BOOT, b'{"id":1,"ok":true}\n' + _TICK_2000]
     )
     transport = SerialTransport("COM_TEST", serial_factory=lambda **_: serial)
 
-    assert transport.poll_ticks() == 2
+    assert transport.poll_ticks() == 1
     assert asyncio.run(transport.write(b'{"id":1,"cmd":"ping"}\n')) == Ack(1, True)
     assert asyncio.run(_collect(transport.read_lines())) == [
         _TICK_1000,
@@ -173,6 +173,47 @@ def test_mock_dates_a_scripted_tick_when_it_arrives_not_when_it_is_read() -> Non
     assert transport.newest_tick_t() == 1000
     assert asyncio.run(_collect(transport.read_lines())) == [_TICK_1000, _TICK_2000]
     assert transport.newest_tick_t() == 2000
+
+
+def test_serial_places_each_ack_among_the_lines_that_came_before_it() -> None:
+    """The reader counts the same lines, so it can tell what preceded the ack."""
+    serial = _FakeSerial(
+        [_TICK_1000 + b"garbage\n", b'{"id":1,"ok":true}\n' + _PRESS_1500]
+    )
+    transport = SerialTransport("COM_TEST", serial_factory=lambda **_: serial)
+
+    transport.poll_ticks()
+    assert asyncio.run(transport.write(b'{"id":1,"cmd":"ping"}\n')) == Ack(1, True)
+
+    assert transport.lines_before_ack(1) == 2
+    assert transport.lines_before_ack(2) is None
+    assert asyncio.run(_collect(transport.read_lines())) == [
+        _TICK_1000,
+        b"garbage\n",
+        _PRESS_1500,
+    ]
+
+
+def test_serial_never_takes_an_ack_that_arrived_before_its_frame_was_written() -> None:
+    """A late ack under a reused id answered an earlier frame, not this one."""
+    serial = _FakeSerial([b'{"id":1,"ok":true}\n' + _TICK_1000, _TICK_2000])
+    transport = SerialTransport("COM_TEST", serial_factory=lambda **_: serial)
+
+    transport.poll_ticks()
+
+    with pytest.raises(AckTimeout):
+        asyncio.run(transport.write(b'{"id":1,"cmd":"ping"}\n'))
+
+
+def test_mock_places_each_ack_in_script_order() -> None:
+    transport = MockTransport(
+        [_TICK_1000, b"garbage\n", b'{"id":1,"ok":true}\n', _TICK_2000]
+    )
+
+    assert asyncio.run(transport.write(b'{"id":1,"cmd":"ping"}\n')) == Ack(1, True)
+
+    assert transport.lines_before_ack(1) == 2
+    assert transport.lines_before_ack(2) is None
 
 
 def _collect_lines(lines: list[bytes]) -> list[Ack | BootEvent | TickEvent | None]:

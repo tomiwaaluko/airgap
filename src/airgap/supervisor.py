@@ -57,8 +57,9 @@ _LCD_WIDTH = 16
 _INTERLOCK_WINDOW_S = 30.0
 _INTERLOCK_WINDOW_MS = 30_000
 _TICK_ARRIVALS_KEPT = 64
-_LINE_TRANSIT_S = 0.1
 _DEVICE_CLOCK_DRIFT = 0.01
+_MILLIS_RESOLUTION_MS = 1
+_PING_INTERVAL_S = 0.5
 _RENEW_INTERVAL_S = 3.0
 _DEFAULT_DWELL_S = 60
 _ARM_DEAD_TIME_S = 2.0
@@ -72,16 +73,27 @@ class SupervisorRejection(ValueError):
 
 
 class _Sighting(NamedTuple):
-    """A tick first seen at `seen_at` that had not arrived at `looked_at`.
+    """A tick first seen arriving at `seen_at`, so sent no later than that.
 
     `position` is its place among the ticks off the wire, so whether it came
-    before or after a press is known from wire order, not the device clock.
+    before or after a restart is known from wire order, not the device clock.
     """
 
     tick_t: int
     position: int
     seen_at: float
-    looked_at: float | None
+
+
+class _AckedWrite(NamedTuple):
+    """A frame written at host time `written_at` whose ack followed `lines_before`.
+
+    The device cannot ack a frame before it is written, and its line is FIFO,
+    so every device line read after the first `lines_before` was sent after
+    `written_at`. No bound on how long a line takes to cross is needed.
+    """
+
+    written_at: float
+    lines_before: int
 
 
 class Supervisor:
@@ -104,9 +116,10 @@ class Supervisor:
         self._last_tick = self._clock()
         self._ticks_arrived = 0
         self._ticks_read = 0
-        self._last_look: float | None = None
+        self._lines_read = 0
         self._tick_arrivals: deque[_Sighting] = deque(maxlen=_TICK_ARRIVALS_KEPT)
         self._last_tick_device_t: int | None = None
+        self._last_tick_line = 0
         self._unparseable = 0
         self._pending: list[str] = []
         self._armed: str | None = None
@@ -117,11 +130,17 @@ class Supervisor:
         self._arm_ack_seq = 0
         self._arm_acked_device_t: int | None = None
         self._arm_sent_at: float | None = None
+        self._arm_write: _AckedWrite | None = None
+        self._pings: list[_AckedWrite] = []
+        self._last_ping_at: float | None = None
+        self._writes_in_flight = 0
+        self._late_ids: set[int] = set()
         self._approve: ButtonEvent | None = None
         self._approve_seq = 0
         self._approve_host_at: float | None = None
-        self._approve_ticks_read = 0
+        self._approve_lines_read = 0
         self._approve_prev_tick_t: int | None = None
+        self._approve_prev_tick_line = 0
         self._approve_consumed = False
         self._human_resolved = False
         self._renewing = False
@@ -177,11 +196,13 @@ class Supervisor:
         self._arm_ack_seq = 0
         self._arm_acked_device_t = None
         self._arm_sent_at = None
+        self._forget_acked_writes()
         self._approve = None
         self._approve_seq = 0
         self._approve_host_at = None
-        self._approve_ticks_read = 0
+        self._approve_lines_read = 0
         self._approve_prev_tick_t = None
+        self._approve_prev_tick_line = 0
         self._approve_consumed = False
         self._human_resolved = False
         self._renewing = False
@@ -203,6 +224,7 @@ class Supervisor:
             self._forget_arrivals_on_reset(ev.t)
             self._last_tick = self._clock()
             self._last_tick_device_t = ev.t
+            self._last_tick_line = self._lines_read
             if ev.btns == 0:
                 self._buttons_released = True
             await self.tick_cycle()
@@ -225,9 +247,13 @@ class Supervisor:
         Rule 5 counts *consecutive* unparseable lines. A caller that decoded
         valid lines itself would leave the counter climbing across good ticks.
         Ticks are counted here too, in wire order, which is what places each
-        sighting before or after a press.
+        sighting before or after a restart. So is every line that is not an
+        ack, exactly as the transport counts them ahead of each ack, which is
+        what places a press before or after a ping's ack.
         """
         decoded = decode(line)
+        if not isinstance(decoded, Ack):
+            self._lines_read += 1
         if decoded is None:
             self._unparseable += 1
             if self._unparseable >= 3:
@@ -287,26 +313,19 @@ class Supervisor:
         itself is still handled in wire order by `serve_link`; nothing is
         consumed here.
 
-        The newest tick is also kept with the moment it was seen and the
-        moment of the look before, when it had not yet arrived, so it was sent
-        after that look, give or take one line's transit. A look's moment is
-        read before the port is: a tick it missed arrived after the port was
-        read, not merely after the look returned. A press is judged only after
-        a look here, and an acked arm looks too, so the first tick after
-        arming is bracketed before the watchdog's next turn.
+        The newest tick is also kept with the moment it was seen, by which it
+        had been sent, so a press near it is at least so old. That can only
+        refuse a press, never vouch for one. A press is judged only after a
+        look here, so the ticks waiting behind it are counted.
         """
-        looked = self._clock()
         arrived = self._transport.poll_ticks()
         now = self._clock()
         if arrived > self._ticks_arrived:
             self._last_tick = now
             newest = self._transport.newest_tick_t()
             if newest is not None:
-                self._tick_arrivals.append(
-                    _Sighting(newest, arrived, now, self._last_look)
-                )
+                self._tick_arrivals.append(_Sighting(newest, arrived, now))
         self._ticks_arrived = arrived
-        self._last_look = looked
 
     def _forget_arrivals_on_reset(self, device_t: int) -> None:
         """A tick read with an older t than the one before it means a restart.
@@ -325,9 +344,17 @@ class Supervisor:
             self._tick_arrivals.popleft()
 
     async def tick_cycle(self) -> None:
-        """Drive queued frames, renewals and dwell from the injected clock."""
+        """Drive queued frames, armed pings, renewals and dwell from the clock.
+
+        A waiting request is pinged and a closed contact is renewed; the two
+        never overlap, because renewal starts only after the verdict that
+        ends pinging.
+        """
         await self._drain_global_queue()
-        if self._in_safe_state or not self._renewing:
+        if self._in_safe_state:
+            return
+        if not self._renewing:
+            await self._ping_if_due()
             return
         now = self._clock()
         if self._dwell_deadline is not None and now >= self._dwell_deadline:
@@ -356,6 +383,7 @@ class Supervisor:
         try:
             armed = self._armed
             self._stop_renewing()
+            self._forget_acked_writes()
             self._global_queue.clear()
             pending = list(self._pending)
             self._pending.clear()
@@ -490,11 +518,15 @@ class Supervisor:
         return len(self._sent_relay) >= 1
 
     async def _write(self, cmd: Command, generation: int) -> Ack:
+        """Read the clock before the frame goes out: an ack cannot precede it."""
         if isinstance(cmd, ArmCommand) and cmd.req == self._armed:
             self._note_arm_sent()
+        written_at = self._clock()
+        self._writes_in_flight += 1
         try:
             ack = await self._transport.write(encode(cmd))
         except AckTimeout:
+            self._late_ids.add(cmd.id)
             if isinstance(cmd, RelayCommand) and not self._entering_safe:
                 await self.enter_safe_state("ack_timeout")
             raise
@@ -502,6 +534,8 @@ class Supervisor:
             if not self._entering_safe:
                 await self.enter_safe_state("serial_error")
             raise
+        finally:
+            self._writes_in_flight -= 1
         now = self._clock()
         self._sent_global.append(now)
         if isinstance(cmd, ToneCommand):
@@ -510,7 +544,7 @@ class Supervisor:
             self._sent_lcd.append(now)
         elif isinstance(cmd, RelayCommand) and cmd.closed is True:
             self._sent_relay.append(now)
-        await self._after_write(cmd, ack, generation)
+        await self._after_write(cmd, ack, generation, written_at)
         return ack
 
     def _note_arm_sent(self) -> None:
@@ -523,12 +557,86 @@ class Supervisor:
         if self._arm_sent_at is None:
             self._arm_sent_at = self._clock()
 
-    async def _after_write(self, cmd: Command, ack: Ack, generation: int) -> None:
+    def _note_ping(
+        self, cmd: PingCommand, ack: Ack, generation: int, written_at: float
+    ) -> None:
+        """Keep a ping only if it was this arm's and its ack can be placed.
+
+        Only an ack inside the deadline gets here; a late one raised instead,
+        so it never vouches. Acks are matched on id alone (spec/01), so once
+        any command's ack under an id was late, that ack may still be on its
+        way and could be taken for this one's: such an id never vouches. Pings
+        30 s old can never vouch again and go.
+        """
+        if (
+            not ack.ok
+            or cmd.id in self._late_ids
+            or generation != self._arm_generation
+            or self._armed is None
+            or self._in_safe_state
+        ):
+            return
+        lines_before = self._transport.lines_before_ack(cmd.id)
+        if lines_before is None:
+            return
+        now = self._clock()
+        self._pings = [
+            ping for ping in self._pings if now - ping.written_at < _INTERLOCK_WINDOW_S
+        ]
+        self._pings.append(_AckedWrite(written_at, lines_before))
+
+    def _forget_acked_writes(self) -> None:
+        self._arm_write = None
+        self._pings = []
+        self._last_ping_at = None
+
+    async def _ping_if_due(self) -> None:
+        """Keep wire-order proof of a press's age while a request waits.
+
+        A ping written at W whose ack the device sends before a press shows
+        the press originated after W, and once the arm is 30 s old that is
+        the only thing condition 5 can pass on. A ping waits for any write in
+        flight and for room under the global rate, so it never queues, never
+        displaces a command, and its own timeout is the only one caught here.
+        A late ack proves nothing and is no fault: Rule 5 still answers to
+        ticks and relay acks, not pings.
+        """
+        if (
+            self._armed is None
+            or not self._arm_acked
+            or self._human_resolved
+            or self._approve_consumed
+            or self._writes_in_flight
+            or self._global_queue
+            or not self._global_has_room()
+        ):
+            return
+        now = self._clock()
+        if (
+            self._last_ping_at is not None
+            and now - self._last_ping_at < _PING_INTERVAL_S
+        ):
+            return
+        self._last_ping_at = now
+        try:
+            await self.send(PingCommand(id=self._internal_ids.next()))
+        except AckTimeout:
+            _log.info("ping ack missed its deadline; it vouches for no press")
+
+    async def _after_write(
+        self, cmd: Command, ack: Ack, generation: int, written_at: float
+    ) -> None:
+        if isinstance(cmd, PingCommand):
+            self._note_ping(cmd, ack, generation, written_at)
+            return
         if isinstance(cmd, ArmCommand) and ack.ok and cmd.req == self._armed:
             self._seq += 1
             self._arm_ack_seq = self._seq
             self._arm_acked = True
             self._arm_acked_device_t = self._last_tick_device_t
+            lines_before = self._transport.lines_before_ack(cmd.id)
+            if lines_before is not None:
+                self._arm_write = _AckedWrite(written_at, lines_before)
             try:
                 self._note_arrived_ticks()
             except OSError:
@@ -606,8 +714,9 @@ class Supervisor:
         self._approve = ev
         self._approve_seq = self._seq
         self._approve_host_at = self._clock()
-        self._approve_ticks_read = self._ticks_read
+        self._approve_lines_read = self._lines_read
         self._approve_prev_tick_t = self._last_tick_device_t
+        self._approve_prev_tick_line = self._last_tick_line
         failed = self._interlock_failure()
         if failed is not None:
             _log.warning("interlock rejected button: condition %s failed", failed)
@@ -709,26 +818,30 @@ class Supervisor:
         return None
 
     def _press_fresh(self, press_t: int) -> bool:
-        """Condition 5 passes only when host time shows the press under 30 s.
+        """Condition 5 passes only when host time proves the press under 30 s.
 
-        When a press is handled says nothing about when it was sent: it may
-        have waited in the queue, or in the port while the loop stalled, with
-        newer ticks behind it (R-1). Wire order and host time do. A tick read
-        before the press was sent before it, and after the look before that
-        tick's sighting, less one line's transit, which a healthy link keeps
-        inside the 100 ms the device has to ack a command (spec/01). A press
-        carrying R was sent after `arm` R was first written. Either makes the
-        press younger than the time since, so the least of those must be under
-        30 s. Evicted, missing or stall-wide evidence leaves no such bound,
-        and the press is refused.
+        The press originated when the firmware wrote its frame. When it was
+        handled says nothing about when that was: it may have waited in the
+        queue, in the port, or on a slow line, with newer ticks behind it
+        (R-1). The proof is host time and wire order. A press carrying R was
+        written after `arm` R was first written. A frame written at W cannot
+        be acked before W, so a press that follows a ping's ack on the FIFO
+        line was written after W. Each makes the press younger than `now - W`
+        and the least of those must be under 30 s; with neither, the press is
+        refused. Pings keep that proof current while a request waits.
 
-        Device time stays out of that bound; DESIGN F11 makes it diagnostic.
+        No bound on how long a line takes to cross is assumed. spec/01's
+        100 ms is the device's deadline for acking a command, not a limit on
+        how late an event may arrive, so it vouches for no press. A ping acked
+        after the press says nothing about it, and one whose ack missed that
+        deadline is never kept, so a slow line refuses rather than approves.
+
+        Device time stays out of the bound; DESIGN F11 makes it diagnostic.
         Subtracting it let a device clock faster than the drift allowed for,
         or a frame that decodes with an inflated `t`, make a press a minute
-        old look seconds old, and the old tick period of slack let one 30.9 s
-        old through. Device time may still refuse: each sighting gives an age
-        the press has at least, and a `t` the ticks before it rule out is not
-        evidence about this press at all.
+        old look seconds old. Device time may still refuse: each sighting
+        gives an age the press has at least, and a `t` the ticks before it
+        rule out is not evidence about this press at all.
         """
         now = self._clock()
         if any(
@@ -736,41 +849,43 @@ class Supervisor:
             for sighting in self._tick_arrivals
         ):
             return False
-        before = [
-            (sighting.tick_t, sighting.looked_at)
-            for sighting in self._tick_arrivals
-            if sighting.looked_at is not None
-            and sighting.position <= self._approve_ticks_read
-        ]
-        if not self._press_t_consistent(press_t, now, before[-1] if before else None):
+        if not self._press_t_consistent(press_t, now):
             return False
-        bounds = [now - looked_at + _LINE_TRANSIT_S for _, looked_at in before]
+        bounds = [
+            now - ping.written_at
+            for ping in self._pings
+            if ping.lines_before < self._approve_lines_read
+        ]
         if self._arm_sent_at is not None:
             bounds.append(now - self._arm_sent_at)
         return bool(bounds) and min(bounds) < _INTERLOCK_WINDOW_S
 
-    def _press_t_consistent(
-        self, press_t: int, now: float, newest: tuple[int, float] | None
-    ) -> bool:
+    def _press_t_consistent(self, press_t: int, now: float) -> bool:
         """A `t` the ticks before the press rule out is a corrupted frame (F4).
 
         The firmware stamps a loop's frames from one `millis()` and reads the
         buttons before it ticks, so a press is never stamped before the tick
         read ahead of it on the same boot, and a press carrying R cannot
         follow a restart without a new arm. Nor can the device have counted
-        more time since the newest tick sighted before the press than the host
-        has since the look before that sighting, drift and transit allowed.
+        more time from that tick to the press than the host has had since a
+        frame whose ack came before the tick on the wire: the tick was sent
+        after that write and the press before now. Drift is allowed, and one
+        millisecond because `millis()` counts whole ones.
         """
-        if (
-            self._approve_prev_tick_t is not None
-            and press_t < self._approve_prev_tick_t
-        ):
-            return False
-        if newest is None:
+        tick_t = self._approve_prev_tick_t
+        if tick_t is None:
             return True
-        tick_t, looked_at = newest
-        elapsed_s = now - looked_at + _LINE_TRANSIT_S
-        return press_t - tick_t < elapsed_s * 1000 * (1 + _DEVICE_CLOCK_DRIFT)
+        if press_t < tick_t:
+            return False
+        written = [
+            acked.written_at
+            for acked in (*self._pings, self._arm_write)
+            if acked is not None and acked.lines_before < self._approve_prev_tick_line
+        ]
+        if not written:
+            return True
+        elapsed_ms = (now - max(written)) * 1000 * (1 + _DEVICE_CLOCK_DRIFT)
+        return press_t - tick_t - _MILLIS_RESOLUTION_MS < elapsed_ms
 
     @staticmethod
     def _least_age_s(sighting: _Sighting, press_t: int, now: float) -> float:
@@ -883,6 +998,7 @@ class Supervisor:
         self._arm_ack_seq = 0
         self._arm_acked_device_t = None
         self._arm_sent_at = None
+        self._forget_acked_writes()
         self._relay_gated = False
 
     def _audit(

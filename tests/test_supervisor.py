@@ -72,6 +72,10 @@ class AutoAckTransport:
     def newest_tick_t(self) -> int | None:
         return self.newest_t
 
+    def lines_before_ack(self, command_id: int) -> int | None:
+        """No device line is modelled, so no ack can be placed among them."""
+        return None
+
     def close(self) -> None:
         self._closed = True
 
@@ -744,9 +748,42 @@ def test_stale_queued_arm_and_disarm_never_touch_a_newer_arm() -> None:
             TickEvent(dial=5, relay=False, armed=False, lease_ms=0, btns=0, t=20)
         )
     )
-    assert _ids(transport)[10:] == [20, 21]
+    after = [frame for frame in _frames(transport)[10:] if frame["cmd"] != "ping"]
+    assert [frame["id"] for frame in after] == [20, 21]
     _run(supervisor.on_event(ButtonEvent(which="approve", req="bbbbbbbb", t=30)))
     assert resolved_via == [("bbbbbbbb", Verdict.APPROVED, "human")]
+
+
+def test_an_armed_ping_waits_for_room_and_for_any_write_in_flight() -> None:
+    """A ping never queues behind, crowds out, or overlaps another command."""
+
+    async def scenario() -> None:
+        clock = Clock()
+        transport = StallingTransport()
+        supervisor = Supervisor(transport, clock=clock)
+        supervisor.arm("aaaaaaaa")
+        await supervisor.send(ArmCommand(id=1, req="aaaaaaaa"))
+        for index in range(9):
+            await supervisor.send(LedCommand(id=index + 2, state=LedState.RED))
+
+        await supervisor.tick_cycle()
+        assert [frame["cmd"] for frame in _frames(transport)].count("ping") == 0
+
+        clock.advance(1.0)
+        transport.stall_cmd = "led"
+        held = asyncio.create_task(
+            supervisor.send(LedCommand(id=20, state=LedState.AMBER))
+        )
+        await transport.stalled.wait()
+        await supervisor.tick_cycle()
+        assert [frame["cmd"] for frame in _frames(transport)].count("ping") == 0
+
+        transport.release.set()
+        await held
+        await supervisor.tick_cycle()
+        assert [frame["cmd"] for frame in _frames(transport)][-2:] == ["led", "ping"]
+
+    _run(scenario())
 
 
 class FlakyActuatorTransport(AutoAckTransport):
