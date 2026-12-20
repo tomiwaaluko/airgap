@@ -86,6 +86,7 @@ class Supervisor:
         self._on_resolve = on_resolve
         self._on_audit = on_audit
         self._last_tick = self._clock()
+        self._ticks_arrived = 0
         self._last_tick_device_t: int | None = None
         self._unparseable = 0
         self._pending: list[str] = []
@@ -223,15 +224,43 @@ class Supervisor:
             await handler(line)
 
     async def check_watchdog(self) -> None:
+        """Rule 5 asks whether the device is ticking, not whether we kept up.
+
+        A tick that has arrived but is still waiting behind request handlers is
+        not an absent tick. Counting only handled ticks let a request flood
+        hold one past 3000 ms and release the armed request as `link_lost`
+        while the device was still ticking (F-1). Reading the port can itself
+        fail, which is a serial error and fails closed like any other.
+        """
         if self._in_safe_state:
             return
         if not self._transport.connected:
             await self.enter_safe_state("disconnect")
             return
+        try:
+            self._note_arrived_ticks()
+        except OSError:
+            await self.enter_safe_state("serial_error")
+            return
         if self._clock() - self._last_tick >= _TICK_TIMEOUT_S:
             await self.enter_safe_state("tick_starvation")
             return
         await self.tick_cycle()
+
+    def _note_arrived_ticks(self) -> None:
+        """Credit a tick when the watchdog first sees that it arrived.
+
+        The transport's count is cumulative, so a tick first seen here arrived
+        after the previous check: it is credited at most one watchdog period
+        after it arrived, never before. Only an increase counts, so a count
+        that stalls or goes backwards is never mistaken for a tick. The tick
+        itself is still handled in wire order by `serve_link`; nothing is
+        consumed here.
+        """
+        arrived = self._transport.poll_ticks()
+        if arrived > self._ticks_arrived:
+            self._last_tick = self._clock()
+        self._ticks_arrived = arrived
 
     async def tick_cycle(self) -> None:
         """Drive queued frames, renewals and dwell from the injected clock."""

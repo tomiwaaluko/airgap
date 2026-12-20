@@ -8,7 +8,7 @@ from typing import Protocol, cast, runtime_checkable
 
 import serial  # type: ignore[import-untyped]
 
-from airgap.protocol import Ack, decode
+from airgap.protocol import Ack, TickEvent, decode
 
 _MAX_FRAME_LENGTH = 200
 _ACK_TIMEOUT_SECONDS = 0.1
@@ -28,6 +28,8 @@ class Transport(Protocol):
     async def write(self, frame: bytes) -> Ack: ...
 
     async def read_lines(self) -> AsyncIterator[bytes]: ...
+
+    def poll_ticks(self) -> int: ...
 
     def close(self) -> None: ...
 
@@ -95,6 +97,7 @@ class SerialTransport:
         self._assembler = _LineAssembler()
         self._event_lines: deque[bytes] = deque()
         self._acks: dict[int, Ack] = {}
+        self._ticks_received = 0
         self._closed = False
 
     @property
@@ -123,6 +126,16 @@ class SerialTransport:
             self._ingest_available()
             await asyncio.sleep(0)
 
+    def poll_ticks(self) -> int:
+        """Take what the device already sent, so a busy reader is not a dead link.
+
+        Every line stays queued for `read_lines` in arrival order; this only
+        moves bytes off the port and reports how many tick frames have arrived
+        in total. The caller owns the clock, so it decides when they count.
+        """
+        self._ingest_available()
+        return self._ticks_received
+
     def close(self) -> None:
         self._closed = True
         self._serial.close()
@@ -145,8 +158,10 @@ class SerialTransport:
             decoded = decode(line)
             if isinstance(decoded, Ack):
                 self._acks[decoded.id] = decoded
-            else:
-                self._event_lines.append(line)
+                continue
+            if isinstance(decoded, TickEvent):
+                self._ticks_received += 1
+            self._event_lines.append(line)
 
 
 class MockTransport:
@@ -155,6 +170,7 @@ class MockTransport:
     def __init__(self, script: Iterable[bytes | None] = ()) -> None:
         self._script = deque(script)
         self._queued_lines: deque[bytes] = deque()
+        self._ticks_received = 0
         self._closed = False
         self.writes: list[bytes] = []
 
@@ -185,6 +201,10 @@ class MockTransport:
                 return
             yield line
 
+    def poll_ticks(self) -> int:
+        """A script line arrives when consumed; one queued by `write` is unread."""
+        return self._ticks_received
+
     def close(self) -> None:
         self._closed = True
 
@@ -194,6 +214,8 @@ class MockTransport:
         line = self._script.popleft()
         if line is None:
             self._closed = True
+        elif isinstance(decode(line), TickEvent):
+            self._ticks_received += 1
         return line
 
 

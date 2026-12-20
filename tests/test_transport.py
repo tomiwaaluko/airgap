@@ -109,6 +109,40 @@ def test_serial_discards_only_an_overflowed_line_and_recovers() -> None:
     assert transport.overflow_count == 1
 
 
+_TICK_1000, _TICK_2000 = (
+    b'{"ev":"tick","dial":7,"relay":false,"armed":false,"lease_ms":0,"btns":0,"t":1000}\n',
+    b'{"ev":"tick","dial":7,"relay":false,"armed":false,"lease_ms":0,"btns":0,"t":2000}\n',
+)
+_BOOT = b'{"ev":"boot","fw":"1.0.0","t":12}\n'
+
+
+def test_serial_poll_counts_ticks_and_leaves_every_line_for_the_reader() -> None:
+    serial = _FakeSerial(
+        [_TICK_1000 + b"garbage\n" + _BOOT + b'{"id":1,"ok":true}\n' + _TICK_2000]
+    )
+    transport = SerialTransport("COM_TEST", serial_factory=lambda **_: serial)
+
+    assert transport.poll_ticks() == 2
+    assert asyncio.run(transport.write(b'{"id":1,"cmd":"ping"}\n')) == Ack(1, True)
+    assert asyncio.run(_collect(transport.read_lines())) == [
+        _TICK_1000,
+        b"garbage\n",
+        _BOOT,
+        _TICK_2000,
+    ]
+    assert transport.poll_ticks() == 2
+
+
+def test_mock_counts_a_scripted_tick_when_it_arrives_not_when_it_is_read() -> None:
+    transport = MockTransport([_TICK_1000, b'{"id":1,"ok":true}\n', _TICK_2000])
+
+    assert transport.poll_ticks() == 0
+    assert asyncio.run(transport.write(b'{"id":1,"cmd":"ping"}\n')) == Ack(1, True)
+    assert transport.poll_ticks() == 1
+    assert asyncio.run(_collect(transport.read_lines())) == [_TICK_1000, _TICK_2000]
+    assert transport.poll_ticks() == 2
+
+
 def _collect_lines(lines: list[bytes]) -> list[Ack | BootEvent | TickEvent | None]:
     from airgap.protocol import decode
 

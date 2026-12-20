@@ -15,7 +15,14 @@ from httpx import ASGITransport, AsyncClient
 from hypothesis import assume, given, settings
 from hypothesis import strategies as st
 from test_seed_demo import run_broker, seed_demo
-from test_supervisor import AutoAckTransport, Clock, StallingTransport
+from test_supervisor import (
+    AutoAckTransport,
+    Clock,
+    StallingTransport,
+    WirePort,
+    tick_line,
+    wired,
+)
 from test_warden import (
     UNRECORDABLE,
     RecordingSession,
@@ -625,6 +632,117 @@ async def _tick_starvation_link_lost() -> None:
         assert body["verdict"] == Verdict.LINK_LOST
         assert body["decided_by"] == DecidedBy.SYSTEM
         assert body["verdict"] != Verdict.DENIED
+
+
+def _button_line(which: str, req: str, *, t: int) -> bytes:
+    frame = {"ev": "btn", "which": which, "req": req, "t": t}
+    return json.dumps(frame, separators=(",", ":")).encode("ascii") + b"\n"
+
+
+def _flood_body(second: int, n: int) -> dict[str, object]:
+    return {
+        "actor": f"flood-{second}-{n}",
+        "tool_name": f"flood.t{n}",
+        "tool_args": {"v": list(range(64))},
+        "justification": "flood",
+    }
+
+
+def _arm_written(port: WirePort) -> bool:
+    return any(b'"cmd":"arm"' in frame for frame in port.written)
+
+
+def test_ticks_waiting_behind_a_request_flood_keep_the_armed_request() -> None:
+    _run(_flood_behind_waiting_ticks())
+
+
+async def _flood_behind_waiting_ticks() -> None:
+    """F-1: a flood that keeps the drain from reading is not a lost link.
+
+    The drain never runs while the flood does, so every tick the device sends
+    stays unread on the port, the way the event loop held them under load.
+    Each pump is the host loop's watchdog getting a turn between handlers.
+    Afterwards the drain catches up in wire order and the human decides.
+    """
+    port = WirePort()
+    transport = wired(port)
+    harness = _harness(
+        transport=transport,
+        policies=(_rule(PolicyAction.BLOCK, pattern="flood.*", min_dial=0),),
+    )
+    async with _client(harness) as client:
+        await _startup(harness)
+        victim = asyncio.create_task(_post_approval(client, harness.agent))
+        await _wait_for(lambda: _arm_written(port))
+        victim_id = harness.broker.armed_id
+        assert victim_id is not None
+        for second in range(1, 11):
+            port.send(tick_line(100 + second * 1000, armed=True))
+            responses = await asyncio.gather(
+                *(
+                    _post_approval(client, harness.agent, _flood_body(second, n))
+                    for n in range(8)
+                )
+            )
+            assert {response.json()["verdict"] for response in responses} == {
+                Verdict.DENIED
+            }
+            harness.clock.advance(1.0)
+            await harness.broker.pump()
+
+        assert harness.supervisor.healthy is True
+        assert harness.broker.armed_id == victim_id
+        assert not victim.done()
+        assert AuditEvent.SAFE_STATE not in [event for event, _, _ in harness.audits]
+
+        lines = transport.read_lines()
+        for _ in range(10):
+            await harness.broker.feed_line(await anext(lines))
+        port.send(_button_line("approve", victim_id, t=10_150))
+        await harness.broker.feed_line(await anext(lines))
+        body = (await victim).json()
+
+    assert body["verdict"] == Verdict.APPROVED
+    assert body["decided_by"] == DecidedBy.HUMAN
+
+
+def test_silence_after_ticks_stop_arriving_still_releases_link_lost() -> None:
+    _run(_silence_after_waiting_ticks())
+
+
+async def _silence_after_waiting_ticks() -> None:
+    """Recognising waiting ticks must not hide a device that stopped sending."""
+    port = WirePort()
+    harness = _harness(transport=wired(port))
+    async with _client(harness) as client:
+        await _startup(harness)
+        victim = asyncio.create_task(_post_approval(client, harness.agent))
+        await _wait_for(lambda: _arm_written(port))
+        victim_id = harness.broker.armed_id
+        for second in range(1, 4):
+            port.send(tick_line(100 + second * 1000, armed=True))
+            harness.clock.advance(1.0)
+            await harness.broker.pump()
+        harness.clock.advance(2.999)
+        await harness.broker.pump()
+        assert harness.supervisor.healthy is True
+        assert not victim.done()
+
+        harness.clock.advance(0.002)
+        await harness.broker.pump()
+        body = (await victim).json()
+
+    assert body["verdict"] == Verdict.LINK_LOST
+    assert body["decided_by"] == DecidedBy.SYSTEM
+    safe = [
+        payload
+        for event, _, payload in harness.audits
+        if event == AuditEvent.SAFE_STATE
+    ]
+    assert safe == [{"reason": "tick_starvation", "armed": victim_id}]
+    assert harness.order.index(f"audit:{AuditEvent.SAFE_STATE}") < (
+        harness.order.index(f"audit:{AuditEvent.RESOLVED}")
+    )
 
 
 def test_startup_marks_pending_link_lost() -> None:

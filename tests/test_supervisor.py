@@ -26,7 +26,7 @@ from airgap.protocol import (
     encode,
 )
 from airgap.supervisor import Supervisor, SupervisorRejection
-from airgap.transport import AckTimeout
+from airgap.transport import AckTimeout, SerialTransport
 from airgap.vocab import AuditEvent, LedState, TonePattern, Verdict
 
 
@@ -48,6 +48,7 @@ class AutoAckTransport:
         self.writes: list[bytes] = []
         self._closed = False
         self.timeout_on_relay = False
+        self.ticks_arrived = 0
 
     @property
     def connected(self) -> bool:
@@ -63,6 +64,9 @@ class AutoAckTransport:
     async def read_lines(self) -> AsyncIterator[bytes]:
         if False:
             yield b""
+
+    def poll_ticks(self) -> int:
+        return self.ticks_arrived
 
     def close(self) -> None:
         self._closed = True
@@ -96,8 +100,67 @@ class StallingTransport(AutoAckTransport):
         return Ack(int(payload["id"]), True)
 
 
+class WirePort:
+    """A pyserial-shaped port the device writes into; it acks every frame.
+
+    Nothing reads it unless something asks, which is how a request flood left
+    ticks the device had already sent sitting unread on the host.
+    """
+
+    def __init__(self) -> None:
+        self.is_open = True
+        self.written: list[bytes] = []
+        self.error: OSError | None = None
+        self._buffer = bytearray()
+
+    def send(self, line: bytes) -> None:
+        self._buffer += line
+
+    @property
+    def in_waiting(self) -> int:
+        if self.error is not None:
+            raise self.error
+        return len(self._buffer)
+
+    def read(self, size: int = 1) -> bytes:
+        chunk = bytes(self._buffer[:size])
+        del self._buffer[:size]
+        return chunk
+
+    def write(self, data: bytes) -> int:
+        self.written.append(data)
+        command_id = json.loads(data.decode("ascii"))["id"]
+        self._buffer += json.dumps({"id": command_id, "ok": True}).encode("ascii")
+        self._buffer += b"\n"
+        return len(data)
+
+    def close(self) -> None:
+        self.is_open = False
+
+
+def wired(port: WirePort) -> SerialTransport:
+    return SerialTransport("COM_TEST", serial_factory=lambda **_: port)
+
+
+def tick_line(t: int, *, armed: bool = False) -> bytes:
+    frame = {
+        "ev": "tick",
+        "dial": 5,
+        "relay": False,
+        "armed": armed,
+        "lease_ms": 0,
+        "btns": 0,
+        "t": t,
+    }
+    return json.dumps(frame, separators=(",", ":")).encode("ascii") + b"\n"
+
+
 def _run(coro: Awaitable[None]) -> None:
     asyncio.run(coro)
+
+
+async def _take(lines: AsyncIterator[bytes], count: int) -> list[bytes]:
+    return [await anext(lines) for _ in range(count)]
 
 
 def _frames(transport: AutoAckTransport) -> list[dict[str, object]]:
@@ -339,6 +402,115 @@ def test_tick_starvation_enters_safe_state() -> None:
         frame.get("cmd") == "flag" and frame.get("up") is True
         for frame in _frames(transport)
     )
+
+
+def _on_the_wire(
+    port: WirePort,
+) -> tuple[Supervisor, SerialTransport, Clock, RecordingCallbacks]:
+    clock = Clock()
+    transport = wired(port)
+    callbacks = RecordingCallbacks()
+    supervisor = Supervisor(
+        transport,
+        clock=clock,
+        on_resolve_pending=callbacks.on_resolve_pending,
+        on_audit=callbacks.on_audit,
+    )
+    supervisor.track_pending("a91f3c2e")
+    return supervisor, transport, clock, callbacks
+
+
+def test_ticks_waiting_unread_on_the_port_are_not_starvation() -> None:
+    """F-1: a busy host is not a silent device.
+
+    Nothing drains the port, the way a request flood kept the event loop from
+    reading it, and the watchdog itself runs late. The device kept ticking,
+    so no request may be released as link_lost; the ticks stay queued for the
+    drain in the order they arrived.
+    """
+    port = WirePort()
+    supervisor, transport, clock, callbacks = _on_the_wire(port)
+
+    clock.advance(1.0)
+    port.send(tick_line(1000))
+    clock.advance(1.0)
+    port.send(tick_line(2000))
+    clock.advance(1.5)
+    _run(supervisor.check_watchdog())
+
+    assert supervisor.healthy is True
+    assert callbacks.released == []
+    assert not any(event == AuditEvent.SAFE_STATE for event, _, _ in callbacks.audits)
+    assert asyncio.run(_take(transport.read_lines(), 2)) == [
+        tick_line(1000),
+        tick_line(2000),
+    ]
+
+
+def test_3001_ms_after_the_last_arrived_tick_still_enters_safe_state() -> None:
+    """Credit for an arrived tick runs out 3000 ms after the watchdog saw it."""
+    port = WirePort()
+    supervisor, _, clock, callbacks = _on_the_wire(port)
+
+    clock.advance(1.0)
+    port.send(tick_line(1000))
+    _run(supervisor.check_watchdog())
+    clock.advance(2.999)
+    _run(supervisor.check_watchdog())
+
+    assert supervisor.healthy is True
+    assert callbacks.released == []
+
+    clock.advance(0.002)
+    _run(supervisor.check_watchdog())
+
+    assert supervisor.healthy is False
+    assert callbacks.audits[0] == (
+        AuditEvent.SAFE_STATE,
+        None,
+        {"reason": "tick_starvation", "armed": None},
+    )
+    assert callbacks.order.index(f"audit:{AuditEvent.SAFE_STATE}") < (
+        callbacks.order.index("release:a91f3c2e")
+    )
+    assert callbacks.released == [("a91f3c2e", Verdict.LINK_LOST)]
+
+
+def test_only_a_growing_tick_count_is_a_tick() -> None:
+    supervisor, transport, clock, resolved = _supervisor()
+    supervisor.track_pending("a91f3c2e")
+
+    transport.ticks_arrived = 5
+    clock.advance(1.0)
+    _run(supervisor.check_watchdog())
+    transport.ticks_arrived = 2
+    clock.advance(1.0)
+    _run(supervisor.check_watchdog())
+    clock.advance(1.999)
+    _run(supervisor.check_watchdog())
+    assert supervisor.healthy is True
+
+    clock.advance(0.002)
+    _run(supervisor.check_watchdog())
+
+    assert supervisor.healthy is False
+    assert resolved == [("a91f3c2e", Verdict.LINK_LOST)]
+
+
+def test_a_port_that_fails_when_polled_enters_safe_state_as_a_serial_error() -> None:
+    port = WirePort()
+    supervisor, _, _, callbacks = _on_the_wire(port)
+    port.error = OSError("serial port vanished")
+
+    _run(supervisor.check_watchdog())
+
+    assert supervisor.healthy is False
+    assert callbacks.audits[0] == (
+        AuditEvent.SAFE_STATE,
+        None,
+        {"reason": "serial_error", "armed": None},
+    )
+    assert callbacks.released == [("a91f3c2e", Verdict.LINK_LOST)]
 
 
 def test_three_unparseable_lines_enter_safe_state() -> None:
