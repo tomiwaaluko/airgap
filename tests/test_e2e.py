@@ -17,6 +17,8 @@ from sqlalchemy import select, text
 from sqlalchemy.exc import StatementError
 from test_broker import (
     AGENT_BODY,
+    NEVER_CASES,
+    OVERSIZED,
     POISONED_BODIES,
     TOO_DEEP_TOOL_ARGS,
     UI_ORIGIN,
@@ -26,10 +28,15 @@ from test_broker import (
     _client,
     _human_approve,
     _human_deny,
+    _largest_record_round_trip,
     _nested_tool_args,
+    _never_then_probe,
+    _oversized_refused_alone,
     _post_approval,
     _post_raw,
     _post_settled,
+    _record_bytes,
+    _record_of,
     _rule,
     _startup,
     _wait_armed,
@@ -50,7 +57,7 @@ from test_warden import (
 from test_watch import COLLIDING_ARGS, _watcher
 
 import airgap.audit as audit
-from airgap.broker import MAX_TOOL_ARGS_DEPTH, create_app
+from airgap.broker import MAX_RECORD_BYTES, MAX_TOOL_ARGS_DEPTH, create_app
 from airgap.models import AuditLog, Request, WardenAssessment, session_factory
 from airgap.models import engine as application_engine
 from airgap.policy import PolicyRule
@@ -1292,3 +1299,123 @@ def test_escaped_warden_assessment_is_storable_in_postgres() -> None:
             }
         ],
     )
+
+
+def _stored_events() -> list[str]:
+    return [row.event for row in _stored_audit_rows()]
+
+
+@pytest.mark.parametrize("case", sorted(NEVER_CASES))
+def test_never_widens_no_tool_through_the_production_chain(case: str) -> None:
+    """Production append(), a Warden that proposes auto_approve, min_dial 10.
+
+    Before the fix the first three cases answered the next request
+    approved/warden_auto with no human and, for lamp.on, no relay close.
+    """
+    never = NEVER_CASES[case]
+    harness = _e2e_harness(action="auto_approve", policies=never.policies)
+    _run(_never_then_probe(harness, never))
+    assert harness.device.contact_closed is False
+    assert not [
+        payload
+        for event, _, payload in harness.audits
+        if event == AuditEvent.RESOLVED
+        and isinstance(payload, dict)
+        and payload.get("decided_by") == DecidedBy.WARDEN_AUTO
+    ]
+    assert AuditEvent.SAFE_STATE not in _stored_events()
+    _assert_audit(harness)
+
+
+@pytest.mark.parametrize("vector", sorted(OVERSIZED))
+def test_oversized_request_never_reaches_the_production_chain(vector: str) -> None:
+    """A 2**28-byte tool_args string used to pass I1 and reach append().
+
+    PostgreSQL refused it (54000, jsonb string too long), the handler raised
+    into the catch-all, Rule 5 wrote safe_state, and the armed request was
+    released as link_lost/system.
+    """
+    status, detail, build = OVERSIZED[vector]
+    harness = _e2e_harness()
+    _run(_oversized_refused_alone(harness, build(), status=status, detail=detail))
+    assert AuditEvent.SAFE_STATE not in _stored_events()
+    _assert_audit(harness, expected=SPEC_CONSENT_APPROVE, exact=True)
+
+
+def _long_printing_numbers() -> dict[str, object]:
+    """Python writes each in 6 bytes; PostgreSQL's jsonb text prints 300 or more."""
+    empty = _record_bytes({**AGENT_BODY, "tool_args": {"n": []}})
+    count = (MAX_RECORD_BYTES - empty + 1) // 7
+    record: dict[str, object] = {
+        **AGENT_BODY,
+        "tool_args": {"n": [1e308 if index % 2 else 5e-324 for index in range(count)]},
+    }
+    assert MAX_RECORD_BYTES - 7 < _record_bytes(record) <= MAX_RECORD_BYTES
+    return record
+
+
+LARGEST_RECORDS: dict[str, Callable[[], dict[str, object]]] = {
+    "ascii_string": lambda: _record_of(MAX_RECORD_BYTES),
+    "four_byte_string": lambda: _record_of(MAX_RECORD_BYTES, char="\U0001f600"),
+    "numbers_postgres_prints_long": _long_printing_numbers,
+}
+
+
+@pytest.mark.parametrize("shape", sorted(LARGEST_RECORDS))
+def test_largest_recordable_request_round_trips_the_production_chain(
+    shape: str,
+) -> None:
+    """The bound leaves room: stored, read back, armed, and human-approved."""
+    record = LARGEST_RECORDS[shape]()
+    harness = _e2e_harness()
+    body = asyncio.run(_largest_record_round_trip(harness, record))
+    [stored] = [
+        row.payload
+        for row in _stored_audit_rows()
+        if row.event == AuditEvent.REQUEST_CREATED
+        and row.request_id == body["request_id"]
+    ]
+    restored = json.loads(json.dumps(stored["tool_args"]), parse_int=float)
+    assert restored == record["tool_args"]
+    with session_factory()() as session:
+        stored_bytes = session.execute(
+            text(
+                "SELECT octet_length(CAST(payload AS text)) FROM audit_log "
+                "WHERE event = 'request_created' AND request_id = :request_id"
+            ),
+            {"request_id": body["request_id"]},
+        ).scalar_one()
+    if shape == "numbers_postgres_prints_long":
+        assert stored_bytes > 40 * MAX_RECORD_BYTES
+    assert AuditEvent.SAFE_STATE not in _stored_events()
+    _assert_audit(harness)
+
+
+def test_oversized_mcp_call_is_denied_for_that_call_alone() -> None:
+    _run(_oversized_mcp_call())
+
+
+async def _oversized_mcp_call() -> None:
+    harness = _e2e_harness()
+    async with _client(harness) as client:
+        await _startup(harness)
+        victim = asyncio.create_task(_post_approval(client, harness.agent))
+        victim_id = str((await _wait_armed(harness, client))["request_id"])
+        async with _mcp_against_http(harness.app, agent_token=harness.agent) as mcp:
+            result = await asyncio.wait_for(
+                mcp.call_tool(
+                    "request_approval",
+                    {**TOOL_ARGS, "tool_args": {"blob": "a" * MAX_RECORD_BYTES}},
+                ),
+                timeout=5,
+            )
+        assert _text(result).startswith("DENIED: ")
+        assert harness.supervisor.healthy is True
+        assert harness.broker.armed_id == victim_id
+        assert harness.store.pending_count() == 1
+        await _human_approve(harness, victim_id)
+        body = (await asyncio.wait_for(victim, timeout=5)).json()
+    assert body["verdict"] == Verdict.APPROVED
+    assert body["decided_by"] == DecidedBy.HUMAN
+    assert AuditEvent.SAFE_STATE not in _stored_events()
+    _assert_audit(harness, expected=SPEC_CONSENT_APPROVE, exact=True)

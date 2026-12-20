@@ -10,15 +10,23 @@ import math
 import secrets
 import time
 from collections import defaultdict, deque
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Mapping,
+    MutableMapping,
+    Sequence,
+)
 from concurrent.futures import Executor, ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from typing import Any, Self
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from airgap.policy import PolicyRule, matches_tool, resolve
 from airgap.protocol import (
@@ -60,6 +68,8 @@ RATE_WINDOW_S = 60.0
 ARM_DEAD_TIME_S = 2.0
 SHORT_CODE_LEN = 4
 MAX_TOOL_ARGS_DEPTH = 32
+MAX_RECORD_BYTES = 64 * 1024
+MAX_BODY_BYTES = 4 * MAX_RECORD_BYTES
 _SHORT_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 _CSRF_COOKIE = "airgap_csrf"
 _CSRF_HEADER = "x-csrf-token"
@@ -75,6 +85,12 @@ _UI_WRITES = frozenset({("PUT", "/policies/{pattern}")})
 _ACTION_ON_LCD_RISK = frozenset({"low", "medium"})
 
 _log = logging.getLogger(__name__)
+
+type _Message = MutableMapping[str, Any]
+type _Scope = MutableMapping[str, Any]
+type _Receive = Callable[[], Awaitable[_Message]]
+type _Send = Callable[[_Message], Awaitable[None]]
+type _ASGIApp = Callable[[_Scope, _Receive, _Send], Awaitable[None]]
 
 
 @dataclass
@@ -177,6 +193,19 @@ def _check_json(value: object) -> None:
             raise ValueError("only JSON values are allowed")
 
 
+def _canonical_bytes(value: object) -> int:
+    """Size in the spec/05 canonical JSON the audit chain hashes and stores."""
+    return len(
+        json.dumps(
+            value,
+            allow_nan=False,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+    )
+
+
 class ApprovalIn(BaseModel):
     """Refuse at the boundary what the audit chain or the device refuses later.
 
@@ -200,6 +229,28 @@ class ApprovalIn(BaseModel):
         _check_json(value)
         json.dumps(value, allow_nan=False)
         return value
+
+    @model_validator(mode="after")
+    def _recordable_size(self) -> Self:
+        """Bound the whole record, not one string, far below every reader.
+
+        PostgreSQL jsonb refuses a string of 2**28 bytes or more. Accepted, one
+        made append() raise into the catch-all, and Rule 5 released the armed
+        request as link_lost. Counting the canonical bytes of every field also
+        counts each key and array element, so neither a key count nor an array
+        length takes the same path. jsonb prints numerics in full (1e308 as
+        309 digits), so the stored text can be about fifty times this size;
+        at this bound that is still a few megabytes.
+        """
+        record = {
+            "actor": self.actor,
+            "tool_name": self.tool_name,
+            "tool_args": self.tool_args,
+            "justification": self.justification,
+        }
+        if _canonical_bytes(record) > MAX_RECORD_BYTES:
+            raise ValueError("request is too large to record")
+        return self
 
 
 class ApprovalOut(BaseModel):
@@ -785,9 +836,23 @@ class Broker:
         return entries
 
     def _block_tool(self, tool_name: str) -> None:
-        self._policies = [
-            row for row in self._policies if row.tool_pattern != tool_name
-        ]
+        """Block in place: first match wins, so NEVER must not move a row.
+
+        Deleting the exact row and appending the block let whatever broader row
+        sat behind it win instead, so a press on an escalating tool could hand
+        it to an auto_approve glob. Rewriting the exact row where it stands
+        keeps every other row's position, and so every other tool's winner. A
+        broader row ahead of it still wins, exactly as it did before the press.
+        """
+        blocked = False
+        for index, row in enumerate(self._policies):
+            if row.tool_pattern == tool_name:
+                self._policies[index] = replace(
+                    row, action=PolicyAction.BLOCK, updated_by="system"
+                )
+                blocked = True
+        if blocked:
+            return
         self._policies.append(
             _PolicyRow(
                 tool_pattern=tool_name,
@@ -1020,6 +1085,64 @@ async def _invalid_request(request: Request, exc: Exception) -> JSONResponse:
     return JSONResponse({"detail": detail}, status_code=422)
 
 
+class _BodyLimit:
+    """Refuse an oversized body before anything parses it.
+
+    ApprovalIn's record bound runs only once the whole body is parsed and
+    validated; this caps what gets that far. A body refused here never
+    reaches a handler, so it can neither fault into the catch-all nor touch
+    the store, the audit chain, or the device. A declared Content-Length over
+    the bound is refused unread; any other body is counted as it arrives.
+    """
+
+    def __init__(self, app: _ASGIApp) -> None:
+        self._app = app
+
+    async def __call__(self, scope: _Scope, receive: _Receive, send: _Send) -> None:
+        if scope["type"] != "http":
+            await self._app(scope, receive, send)
+            return
+        if _declares_too_much(scope):
+            await _body_too_large(scope, receive, send)
+            return
+        chunks: list[bytes] = []
+        size = 0
+        more = True
+        while more:
+            message = await receive()
+            if message["type"] != "http.request":
+                return
+            chunk = bytes(message.get("body", b""))
+            size += len(chunk)
+            if size > MAX_BODY_BYTES:
+                await _body_too_large(scope, receive, send)
+                return
+            chunks.append(chunk)
+            more = bool(message.get("more_body", False))
+        replayed = False
+
+        async def replay() -> _Message:
+            nonlocal replayed
+            if replayed:
+                return await receive()
+            replayed = True
+            return {"type": "http.request", "body": b"".join(chunks)}
+
+        await self._app(scope, replay, send)
+
+
+def _declares_too_much(scope: _Scope) -> bool:
+    for name, value in scope.get("headers", ()):
+        if name == b"content-length" and value.isdigit():
+            return len(value) > 12 or int(value) > MAX_BODY_BYTES
+    return False
+
+
+async def _body_too_large(scope: _Scope, receive: _Receive, send: _Send) -> None:
+    response = JSONResponse({"detail": "request body too large"}, status_code=413)
+    await response(scope, receive, send)
+
+
 def _route_path(request: Request) -> str:
     route = request.scope.get("route")
     path = getattr(route, "path", None)
@@ -1131,6 +1254,7 @@ def create_app(
 
     app.add_exception_handler(RequestValidationError, _invalid_request)
     app.add_exception_handler(Exception, _unhandled)
+    app.add_middleware(_BodyLimit)
     app.state.broker = broker
     app.state.host_loop = host_loop
     app.state.tokens = dict(broker.tokens_by_scope)

@@ -12,6 +12,9 @@ from typing import Any, cast
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from hypothesis import assume, given, settings
+from hypothesis import strategies as st
+from test_seed_demo import run_broker, seed_demo
 from test_supervisor import AutoAckTransport, Clock, StallingTransport
 from test_warden import (
     UNRECORDABLE,
@@ -24,6 +27,8 @@ from test_warden import (
 
 from airgap.broker import (
     BIND_HOST,
+    MAX_BODY_BYTES,
+    MAX_RECORD_BYTES,
     MAX_TOOL_ARGS_DEPTH,
     ApprovalIn,
     PolicyUpdate,
@@ -31,7 +36,7 @@ from airgap.broker import (
     StoredRequest,
     create_app,
 )
-from airgap.policy import PolicyRule
+from airgap.policy import PolicyRule, matches_tool, resolve
 from airgap.protocol import Ack, BootEvent, ButtonEvent, TickEvent
 from airgap.supervisor import Supervisor
 from airgap.transport import AckTimeout
@@ -1948,3 +1953,514 @@ async def _deepest_legal_tool_args(container: str) -> None:
         assert body["verdict"] == Verdict.APPROVED
         assert body["decided_by"] == DecidedBy.HUMAN
         assert harness.supervisor.healthy is True
+
+
+@dataclass(frozen=True)
+class NeverCase:
+    """After NEVER on `pressed`, the next request for each probe resolves `after`."""
+
+    policies: tuple[PolicyRule, ...]
+    pressed: str
+    probes: tuple[str, ...]
+    after: PolicyAction
+
+
+def _demo_seed_policies() -> tuple[PolicyRule, ...]:
+    return tuple(run_broker.policy_rules_from_rows(seed_demo.DEMO_POLICIES))
+
+
+NEVER_CASES: dict[str, NeverCase] = {
+    "exact_row_ahead_of_a_broad_auto_approve": NeverCase(
+        policies=(
+            _rule(PolicyAction.ESCALATE, pattern="db.drop_table"),
+            _rule(PolicyAction.AUTO_APPROVE, pattern="db.*"),
+        ),
+        pressed="db.drop_table",
+        probes=("db.drop_table",),
+        after=PolicyAction.BLOCK,
+    ),
+    "relay_gated_row_ahead_of_a_broad_auto_approve": NeverCase(
+        policies=(
+            _rule(PolicyAction.ESCALATE, pattern="lamp.on", relay_gated=True),
+            _rule(PolicyAction.AUTO_APPROVE, pattern="lamp.*"),
+        ),
+        pressed="lamp.on",
+        probes=("lamp.on",),
+        after=PolicyAction.BLOCK,
+    ),
+    "literal_glob_tool_name_over_the_demo_seed": NeverCase(
+        policies=(
+            *_demo_seed_policies(),
+            _rule(PolicyAction.AUTO_APPROVE, pattern="db.*"),
+        ),
+        pressed="db.drop_*",
+        probes=("db.drop_table", "db.drop_*"),
+        after=PolicyAction.BLOCK,
+    ),
+    "empty_policy_table": NeverCase(
+        policies=(),
+        pressed="db.drop_table",
+        probes=("db.drop_table",),
+        after=PolicyAction.BLOCK,
+    ),
+    "shadowed_by_an_earlier_broader_row": NeverCase(
+        policies=(_rule(PolicyAction.ESCALATE, pattern="db.*"),),
+        pressed="db.drop_table",
+        probes=("db.drop_table",),
+        after=PolicyAction.ESCALATE,
+    ),
+}
+WIDENING_NEVER_CASES = (
+    "exact_row_ahead_of_a_broad_auto_approve",
+    "relay_gated_row_ahead_of_a_broad_auto_approve",
+    "literal_glob_tool_name_over_the_demo_seed",
+)
+
+
+async def _post_until_settled(
+    harness: Harness,
+    client: AsyncClient,
+    content: bytes | AsyncIterator[bytes],
+) -> asyncio.Task[Any]:
+    """Return once this request is answered, armed, or queued behind the armed one."""
+    known = {row.id for row in (*harness.store.pending(), *harness.store.resolved())}
+    task = asyncio.create_task(
+        client.post(
+            "/request_approval",
+            content=content,
+            headers=_auth(harness.agent, **{"Content-Type": "application/json"}),
+        )
+    )
+
+    def settled() -> bool:
+        if task.done():
+            return True
+        payload = harness.broker.pending_payload()
+        waiting = [payload["armed"], *payload["queue"]]
+        return any(
+            item is not None and item["request_id"] not in known for item in waiting
+        )
+
+    await _wait_for(settled, steps=1000)
+    return task
+
+
+async def _release_buttons(harness: Harness) -> None:
+    """Sit out the arming dead time with every button observed released."""
+    harness.clock.advance(2.0)
+    await harness.broker.on_event(_tick(t=int(harness.clock.t * 1000) + 10_000, btns=0))
+    await harness.broker.pump()
+
+
+async def _press_never(harness: Harness, client: AsyncClient, tool_name: str) -> None:
+    task = asyncio.create_task(
+        _post_approval(client, harness.agent, {**AGENT_BODY, "tool_name": tool_name})
+    )
+    armed = await _wait_armed(harness, client)
+    assert armed["tool_name"] == tool_name
+    await _human_deny(harness, str(armed["request_id"]), which="never")
+    body = (await asyncio.wait_for(task, timeout=5)).json()
+    assert body["verdict"] == Verdict.DENIED
+    assert body["decided_by"] == DecidedBy.HUMAN
+    await _release_buttons(harness)
+
+
+def _assert_never_edited_in_place(
+    before: Sequence[Mapping[str, object]],
+    after: Sequence[Mapping[str, object]],
+    pressed: str,
+) -> None:
+    """NEVER writes a block for the exact tool name and moves no other row."""
+    exact = [row for row in before if row["tool_pattern"] == pressed]
+    assert len(after) == len(before) + (0 if exact else 1)
+    for index, row in enumerate(before):
+        if row["tool_pattern"] == pressed:
+            assert after[index]["tool_pattern"] == pressed
+            assert after[index]["action"] == PolicyAction.BLOCK
+        else:
+            assert after[index] == row
+    if not exact:
+        assert after[-1]["tool_pattern"] == pressed
+        assert after[-1]["action"] == PolicyAction.BLOCK
+
+
+@pytest.mark.parametrize("case", sorted(NEVER_CASES))
+def test_never_blocks_the_exact_tool_and_widens_no_other(case: str) -> None:
+    """NEVER used to delete the exact row and append the block at the end.
+
+    First match wins, so a broader auto_approve row behind the deleted one
+    became the winner: the next request was approved/warden_auto with no
+    human, and for a relay_gated row with no relay close either.
+    """
+    never = NEVER_CASES[case]
+    _run(
+        _never_then_probe(
+            _harness(action="auto_approve", policies=never.policies), never
+        )
+    )
+
+
+async def _never_then_probe(harness: Harness, case: NeverCase) -> None:
+    before = harness.broker.policies_payload()["policies"]
+    async with _client(harness) as client:
+        await _startup(harness)
+        await _press_never(harness, client, case.pressed)
+        for probe in case.probes:
+            task = await _post_until_settled(harness, client, _body(tool_name=probe))
+            if case.after is PolicyAction.BLOCK:
+                assert task.done(), f"{probe} escalated instead of being blocked"
+                body = task.result().json()
+                assert body["verdict"] == Verdict.DENIED, (probe, body)
+                assert body["decided_by"] == DecidedBy.POLICY, (probe, body)
+                continue
+            assert not task.done(), (probe, task.result().json())
+            armed = harness.broker.pending_payload()["armed"]
+            assert armed is not None
+            assert armed["tool_name"] == probe
+            await _human_deny(harness, str(armed["request_id"]))
+            body = (await asyncio.wait_for(task, timeout=5)).json()
+            assert body["decided_by"] == DecidedBy.HUMAN
+            await _release_buttons(harness)
+        assert _relay_close_frames(harness) == []
+        assert harness.supervisor.healthy is True
+        _assert_never_edited_in_place(
+            before, harness.broker.policies_payload()["policies"], case.pressed
+        )
+
+
+_NEVER_PATTERNS = (
+    "*",
+    "db.*",
+    "db.drop_*",
+    "db.drop_table",
+    "db.drop_[*]",
+    "lamp.*",
+    "lamp.on",
+    "x[y]",
+    "?*",
+)
+_NEVER_TOOLS = (
+    "db.drop_table",
+    "db.drop_*",
+    "db.read",
+    "lamp.on",
+    "lamp.off",
+    "x[y]",
+    "xy",
+)
+_NEVER_RULES = st.builds(
+    PolicyRule,
+    tool_pattern=st.sampled_from(_NEVER_PATTERNS),
+    min_dial=st.integers(min_value=0, max_value=11),
+    action=st.sampled_from(PolicyAction),
+    relay_gated=st.booleans(),
+)
+_RESTRICTIVENESS = {
+    PolicyAction.AUTO_APPROVE: 0,
+    PolicyAction.ESCALATE: 1,
+    PolicyAction.BLOCK: 2,
+}
+
+
+def _first_match(rules: Sequence[PolicyRule], tool_name: str) -> PolicyRule | None:
+    return next(
+        (rule for rule in rules if matches_tool(rule.tool_pattern, tool_name)), None
+    )
+
+
+def _compromised_warden_bound(
+    rules: Sequence[PolicyRule], tool_name: str, dial: int
+) -> int:
+    """How restrictive the outcome is when the Warden proposes auto_approve."""
+    return _RESTRICTIVENESS[
+        resolve(PolicyAction.AUTO_APPROVE, _first_match(rules, tool_name), dial)
+    ]
+
+
+def _rules_from_payload(payload: Mapping[str, object]) -> list[PolicyRule]:
+    rows = cast(list[dict[str, Any]], payload["policies"])
+    return [
+        PolicyRule(
+            tool_pattern=row["tool_pattern"],
+            min_dial=row["min_dial"],
+            action=PolicyAction(row["action"]),
+            relay_gated=row["relay_gated"],
+            dwell_s=row["dwell_s"],
+        )
+        for row in rows
+    ]
+
+
+async def _arm_and_press_never(harness: Harness, tool_name: str) -> None:
+    await _startup(harness)
+    task = asyncio.create_task(
+        harness.broker.request_approval(
+            ApprovalIn.model_validate({**AGENT_BODY, "tool_name": tool_name})
+        )
+    )
+    armed = await _wait_armed(harness, cast(AsyncClient, None))
+    await _human_deny(harness, str(armed["request_id"]), which="never")
+    out = await asyncio.wait_for(task, timeout=5)
+    assert (out.verdict, out.decided_by) == (Verdict.DENIED, DecidedBy.HUMAN)
+
+
+@settings(max_examples=200, deadline=None)
+@given(
+    policies=st.lists(_NEVER_RULES, max_size=6).map(tuple),
+    pressed=st.sampled_from(_NEVER_TOOLS),
+)
+def test_never_makes_no_tool_more_permissive_at_any_dial(
+    policies: tuple[PolicyRule, ...], pressed: str
+) -> None:
+    """Against a Warden that always proposes auto_approve, at every dial."""
+    winner = _first_match(policies, pressed)
+    assume(winner is None or winner.action is not PolicyAction.BLOCK)
+    harness = _harness(action="escalate", policies=policies)
+
+    _run(_arm_and_press_never(harness, pressed))
+
+    after = _rules_from_payload(harness.broker.policies_payload())
+    exact = [rule for rule in policies if rule.tool_pattern == pressed]
+    assert len(after) == len(policies) + (0 if exact else 1)
+    for index, rule in enumerate(policies):
+        if rule.tool_pattern != pressed:
+            assert after[index] == rule
+    for tool_name in _NEVER_TOOLS:
+        for dial in range(12):
+            assert _compromised_warden_bound(
+                after, tool_name, dial
+            ) >= _compromised_warden_bound(policies, tool_name, dial), (
+                tool_name,
+                dial,
+            )
+    now = _first_match(after, pressed)
+    if winner is not None and winner.tool_pattern != pressed:
+        assert now == winner, "an earlier broader row stays the winner (E-3)"
+    elif winner is not None or matches_tool(pressed, pressed):
+        assert now is not None
+        assert now.action is PolicyAction.BLOCK
+
+
+def _record_bytes(body: Mapping[str, object]) -> int:
+    """spec/05 canonical JSON: sorted keys, no whitespace, UTF-8."""
+    return len(
+        json.dumps(
+            dict(body),
+            allow_nan=False,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+    )
+
+
+def _record_of(
+    size: int, *, field: str = "tool_args", char: str = "a"
+) -> dict[str, object]:
+    """AGENT_BODY with one string grown until the whole record is `size` bytes."""
+
+    def build(text: str) -> dict[str, object]:
+        if field == "tool_args":
+            return {**AGENT_BODY, "tool_args": {"blob": text}}
+        return {**AGENT_BODY, field: text}
+
+    room = size - _record_bytes(build(""))
+    width = len(char.encode("utf-8"))
+    body = build(char * (room // width) + "a" * (room % width))
+    assert _record_bytes(body) == size
+    return body
+
+
+OVERSIZED_RECORDS: dict[str, Callable[[], dict[str, object]]] = {
+    "tool_args_string": lambda: _record_of(MAX_RECORD_BYTES + 1),
+    "tool_args_two_byte_string": lambda: _record_of(
+        MAX_RECORD_BYTES + 1, char="\u00e9"
+    ),
+    "tool_args_four_byte_string": lambda: _record_of(
+        MAX_RECORD_BYTES + 1, char="\U0001f600"
+    ),
+    "tool_args_key_count": lambda: {
+        **AGENT_BODY,
+        "tool_args": {f"k{index:05d}": 0 for index in range(MAX_RECORD_BYTES // 10)},
+    },
+    "tool_args_array_length": lambda: {
+        **AGENT_BODY,
+        "tool_args": {"rows": [0] * (MAX_RECORD_BYTES // 2)},
+    },
+    "justification": lambda: _record_of(MAX_RECORD_BYTES + 1, field="justification"),
+    "tool_name": lambda: _record_of(MAX_RECORD_BYTES + 1, field="tool_name"),
+    "actor": lambda: _record_of(MAX_RECORD_BYTES + 1, field="actor"),
+}
+
+
+async def _chunks(payload: bytes, size: int = 16 * 1024) -> AsyncIterator[bytes]:
+    for start in range(0, len(payload), size):
+        yield payload[start : start + size]
+
+
+def _padded_body(size: int) -> bytes:
+    """A tiny record inside a body of exactly `size` bytes of legal JSON."""
+    head = _body()
+    return head[:-1] + b" " * (size - len(head)) + head[-1:]
+
+
+def _encoded(build: Callable[[], dict[str, object]]) -> Callable[[], bytes]:
+    return lambda: json.dumps(build()).encode("ascii")
+
+
+OVERSIZED: dict[str, tuple[int, str, Callable[[], bytes | AsyncIterator[bytes]]]] = {
+    **{
+        f"record_{name}": (422, "too large to record", _encoded(build))
+        for name, build in OVERSIZED_RECORDS.items()
+    },
+    "body_whitespace_padding": (
+        413,
+        "request body too large",
+        lambda: _padded_body(MAX_BODY_BYTES + 1),
+    ),
+    "body_one_long_string": (
+        413,
+        "request body too large",
+        lambda: _body(tool_args={"blob": "a" * MAX_BODY_BYTES}),
+    ),
+    "body_chunked_without_content_length": (
+        413,
+        "request body too large",
+        lambda: _chunks(_body(tool_args={"blob": "a" * MAX_BODY_BYTES})),
+    ),
+}
+
+
+@pytest.mark.parametrize("shape", sorted(OVERSIZED_RECORDS))
+def test_record_bound_counts_every_field_key_element_and_utf8_byte(
+    shape: str,
+) -> None:
+    with pytest.raises(ValueError, match="too large to record"):
+        ApprovalIn.model_validate(OVERSIZED_RECORDS[shape]())
+
+
+@pytest.mark.parametrize("char", ["a", "\u00e9", "\U0001f600"])
+@pytest.mark.parametrize("field", ["tool_args", "justification", "tool_name", "actor"])
+def test_largest_recordable_request_passes_the_boundary(field: str, char: str) -> None:
+    record = _record_of(MAX_RECORD_BYTES, field=field, char=char)
+    assert ApprovalIn.model_validate(record)
+
+
+def test_body_bound_counts_bytes_received_not_the_record() -> None:
+    """A tiny record padded with whitespace is still a body nobody should parse."""
+    _run(_body_bound_boundary())
+
+
+async def _body_bound_boundary() -> None:
+    harness = _harness(action="block")
+    async with _client(harness) as client:
+        await _startup(harness)
+        exact = await _post_raw(client, _padded_body(MAX_BODY_BYTES), harness.agent)
+        assert exact.status_code == 200
+        assert exact.json()["decided_by"] == DecidedBy.POLICY
+        audits = len(harness.audits)
+        over = await _post_raw(client, _padded_body(MAX_BODY_BYTES + 1), harness.agent)
+        assert over.status_code == 413
+        assert harness.audits[audits:] == []
+        assert harness.supervisor.healthy is True
+
+
+@pytest.mark.parametrize("vector", sorted(OVERSIZED))
+def test_oversized_request_is_refused_alone_and_the_armed_request_stays_armed(
+    vector: str,
+) -> None:
+    """Accepted, a body PostgreSQL jsonb could not hold made append() raise.
+
+    That raised into the catch-all: HTTP 500, Rule 5 entered the safe state,
+    and the request already armed on the device was released as link_lost.
+    """
+    status, detail, build = OVERSIZED[vector]
+    _run(
+        _oversized_refused_alone(
+            _harness(strict_audit=True), build(), status=status, detail=detail
+        )
+    )
+
+
+async def _oversized_refused_alone(
+    harness: Harness,
+    content: bytes | AsyncIterator[bytes],
+    *,
+    status: int,
+    detail: str,
+) -> None:
+    async with _client(harness) as client:
+        await _startup(harness)
+        victim = asyncio.create_task(_post_approval(client, harness.agent))
+        victim_id = str((await _wait_armed(harness, client))["request_id"])
+        writes = len(harness.transport.writes)
+        audits = len(harness.audits)
+
+        hostile = await _post_until_settled(harness, client, content)
+
+        assert hostile.done(), "accepted and queued behind the armed request"
+        response = hostile.result()
+        assert response.status_code == status
+        assert detail in response.text
+        for path in ("/pending", "/audit"):
+            read = await client.get(path, headers=_auth(harness.ui_ro))
+            assert read.status_code == 200, path
+        assert harness.supervisor.healthy is True
+        assert harness.audits[audits:] == []
+        assert len(harness.transport.writes) == writes
+        assert harness.broker.armed_id == victim_id
+        assert harness.store.pending_count() == 1
+        assert not victim.done()
+
+        await _human_approve(harness, victim_id)
+        body = (await asyncio.wait_for(victim, timeout=5)).json()
+        assert body["verdict"] == Verdict.APPROVED
+        assert body["decided_by"] == DecidedBy.HUMAN
+        assert harness.supervisor.healthy is True
+
+
+def test_largest_recordable_request_stays_readable_queued_and_armed() -> None:
+    """The bound refuses only what a reader or jsonb cannot hold."""
+    _run(
+        _largest_record_round_trip(
+            _harness(strict_audit=True), _record_of(MAX_RECORD_BYTES)
+        )
+    )
+
+
+async def _largest_record_round_trip(
+    harness: Harness, record: Mapping[str, object]
+) -> dict[str, Any]:
+    async with _client(harness) as client:
+        await _startup(harness)
+        victim = asyncio.create_task(_post_approval(client, harness.agent))
+        victim_id = str((await _wait_armed(harness, client))["request_id"])
+
+        request = await _post_until_settled(
+            harness, client, json.dumps(dict(record)).encode("ascii")
+        )
+
+        assert not request.done()
+        pending = await client.get("/pending", headers=_auth(harness.ui_ro))
+        assert pending.status_code == 200
+        assert [item["tool_args"] for item in pending.json()["queue"]] == [
+            record["tool_args"]
+        ]
+        audit_read = await client.get("/audit", headers=_auth(harness.ui_ro))
+        assert audit_read.status_code == 200
+        assert harness.supervisor.healthy is True
+        assert harness.broker.armed_id == victim_id
+
+        await _human_deny(harness, victim_id)
+        victim_body = (await asyncio.wait_for(victim, timeout=5)).json()
+        assert victim_body["decided_by"] == DecidedBy.HUMAN
+        await _release_buttons(harness)
+        armed = await _wait_armed(harness, client)
+        assert armed["tool_args"] == record["tool_args"]
+
+        await _human_approve(harness, str(armed["request_id"]))
+        body = cast(dict[str, Any], (await asyncio.wait_for(request, timeout=5)).json())
+        assert body["verdict"] == Verdict.APPROVED
+        assert body["decided_by"] == DecidedBy.HUMAN
+        assert harness.supervisor.healthy is True
+        return body
