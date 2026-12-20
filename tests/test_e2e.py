@@ -4,10 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Awaitable, Sequence
-from hashlib import sha256
+import os
+from collections.abc import Awaitable, Callable, Iterator, Sequence
+from dataclasses import dataclass
 from typing import Any
 
+import pytest
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import select, text
 from test_broker import (
     UI_ORIGIN,
     Harness,
@@ -22,18 +27,25 @@ from test_broker import (
     _warden,
 )
 from test_mcp_server import TOOL_ARGS, _mcp_against_http, _text
+from test_seed_demo import ROOT, _seed_test_url
 from test_supervisor import Clock
 from test_watch import COLLIDING_ARGS, _watcher
 
+import airgap.audit as audit
 from airgap.broker import create_app
+from airgap.models import AuditLog, session_factory
+from airgap.models import engine as application_engine
 from airgap.policy import PolicyRule
-from airgap.protocol import BootEvent, ButtonEvent, LeaseExpiredEvent, TickEvent
+from airgap.protocol import Ack, BootEvent, ButtonEvent, TickEvent
 from airgap.supervisor import Supervisor
 from airgap.transport import MockTransport
 from airgap.vocab import AuditEvent, DecidedBy, PolicyAction, Verdict
 
 GENESIS_HASH = "0" * 64
 MISMATCHED_REQ = "deadbeef"
+LEASE_S = 10.0
+RENEW_S = 3.0
+DWELL_S = 60.0
 SPEC_CONSENT_APPROVE: tuple[str, ...] = (
     AuditEvent.REQUEST_CREATED,
     AuditEvent.WARDEN_VERDICT,
@@ -57,6 +69,40 @@ T1_ARGS = {
 }
 
 
+@pytest.fixture(scope="module")
+def audit_database() -> Iterator[None]:
+    """The chain is verified by production code, so it needs real PostgreSQL."""
+    url = _seed_test_url()
+    if url is None:
+        pytest.fail(
+            "test_e2e verifies the production audit chain: set "
+            "AIRGAP_TEST_DATABASE_URL (or a non-demo DATABASE_URL) to a "
+            "disposable postgresql+pg8000:// database; the DEMO.md DSN is refused"
+        )
+    previous = os.environ.get("DATABASE_URL")
+    os.environ["DATABASE_URL"] = url
+    application_engine.cache_clear()
+    config = Config(str(ROOT / "alembic.ini"))
+    config.set_main_option("script_location", str(ROOT / "migrations"))
+    config.set_main_option("sqlalchemy.url", url)
+    command.upgrade(config, "head")
+    try:
+        yield
+    finally:
+        application_engine().dispose()
+        application_engine.cache_clear()
+        if previous is None:
+            os.environ.pop("DATABASE_URL", None)
+        else:
+            os.environ["DATABASE_URL"] = previous
+
+
+@pytest.fixture(autouse=True)
+def empty_audit_log(audit_database: None) -> None:
+    with application_engine().begin() as connection:
+        connection.execute(text("TRUNCATE TABLE audit_log RESTART IDENTITY"))
+
+
 def _run(coro: Awaitable[None]) -> None:
     asyncio.run(coro)
 
@@ -77,67 +123,98 @@ def _relay_closes(frames: list[dict[str, object]]) -> list[dict[str, object]]:
     ]
 
 
-def _queue_ack(transport: MockTransport, frame: bytes) -> None:
-    """Script the matching ack MockTransport.write requires, or it AckTimeouts."""
-    payload = json.loads(frame.decode("ascii"))
-    command_id = int(payload["id"])
-    cmd = payload.get("cmd")
-    closed = bool(getattr(transport, "contact_closed", False))
-    if cmd == "relay_renew" and not closed:
-        ack: dict[str, object] = {
-            "id": command_id,
-            "ok": False,
-            "err": "not_closed",
-        }
-    else:
-        ack = {"id": command_id, "ok": True}
-    transport._script.appendleft((json.dumps(ack) + "\n").encode("ascii"))
+class LeaseDevice:
+    """Test-only model of the spec/04 relay lease: software evidence, not hardware.
 
+    MockTransport only changes contact state when the host writes a relay
+    command. Firmware also opens the contact by itself when the 10 s lease
+    lapses, which is the only thing that saves a closed contact after a broker
+    kill, so the e2e harness has to model that or it cannot observe T8 at all.
+    """
 
-def _e2e_harness(
-    *,
-    action: str = "escalate",
-    risk_class: str = "medium",
-    policies: tuple[PolicyRule, ...] = (),
-    expiry_s: float = 30 * 60,
-    dial: int = 0,
-    host_loop: bool = False,
-) -> Harness:
-    clock = Clock()
-    transport = MockTransport()
-    transport.contact_closed = False
-    order: list[str] = []
-    audits: list[tuple[str, str | None, object]] = []
-    chain_rows: list[tuple[int, str, str | None, str, str, str]] = []
-    previous_hash = GENESIS_HASH
-    original_write = transport.write
+    def __init__(
+        self, transport: MockTransport, clock: Clock, order: list[str]
+    ) -> None:
+        self.transport = transport
+        self.clock = clock
+        self.contact_closed = False
+        self.lease_deadline: float | None = None
+        self.lease_opened_at: list[float] = []
+        self._order = order
+        self._write = transport.write
+        transport.write = self._device_write  # type: ignore[method-assign]
 
-    async def tracked_write(frame: bytes) -> Any:
+    def lease_ms(self) -> int:
+        if not self.contact_closed or self.lease_deadline is None:
+            return 0
+        return max(0, int((self.lease_deadline - self.clock.t) * 1000))
+
+    def poll(self) -> None:
+        """One firmware loop pass: expiry drives the pin LOW and emits together."""
+        if (
+            self.contact_closed
+            and self.lease_deadline is not None
+            and self.clock.t >= self.lease_deadline
+        ):
+            self.contact_closed = False
+            self.lease_deadline = None
+            self.lease_opened_at.append(self.clock.t)
+            self._order.append("device:lease_open")
+            line = {"ev": "lease_expired", "t": int(self.clock.t * 1000)}
+            self.transport._queued_lines.append(
+                (json.dumps(line) + "\n").encode("ascii")
+            )
+
+    def emitted_lease_expired(self) -> int:
+        return sum(
+            1
+            for line in self.transport._queued_lines
+            if json.loads(line.decode("ascii")).get("ev") == "lease_expired"
+        )
+
+    async def _device_write(self, frame: bytes) -> Ack:
+        self.poll()
         payload = json.loads(frame.decode("ascii"))
         cmd = str(payload["cmd"])
         if cmd == "relay":
-            order.append(f"write:relay:{str(payload['closed']).lower()}")
+            self._order.append(f"write:relay:{str(payload['closed']).lower()}")
         else:
-            order.append(f"write:{cmd}")
-        _queue_ack(transport, frame)
-        ack = await original_write(frame)
-        if cmd == "relay":
-            transport.contact_closed = bool(payload["closed"])
-        return ack
+            self._order.append(f"write:{cmd}")
+        ack: dict[str, object] = {"id": int(payload["id"]), "ok": True}
+        if cmd == "relay_renew" and not self.contact_closed:
+            ack = {"id": int(payload["id"]), "ok": False, "err": "not_closed"}
+        self.transport._script.appendleft((json.dumps(ack) + "\n").encode("ascii"))
+        result = await self._write(frame)
+        if cmd == "relay" and payload["closed"] is True:
+            self.contact_closed = True
+            self.lease_deadline = self.clock.t + LEASE_S
+        elif cmd == "relay":
+            self.contact_closed = False
+            self.lease_deadline = None
+        elif cmd == "relay_renew" and self.contact_closed:
+            self.lease_deadline = self.clock.t + LEASE_S
+        return result
 
-    transport.write = tracked_write  # type: ignore[method-assign]
 
-    def on_audit(event: str, request_id: str | None, payload: object) -> None:
-        nonlocal previous_hash
-        name = str(event)
-        seq = len(chain_rows) + 1
-        canonical = _canonical(payload)
-        digest = _row_hash(previous_hash, seq, name, request_id, canonical)
-        chain_rows.append((seq, name, request_id, canonical, previous_hash, digest))
-        previous_hash = digest
-        audits.append((name, request_id, payload))
-        order.append(f"audit:{name}")
+@dataclass
+class E2EHarness(Harness):
+    device: LeaseDevice
+    on_audit: Callable[[str, str | None, object], None]
+    policies: tuple[PolicyRule, ...]
 
+
+def _create_app(
+    *,
+    transport: MockTransport,
+    clock: Clock,
+    on_audit: Callable[[str, str | None, object], None],
+    action: str,
+    risk_class: str,
+    policies: tuple[PolicyRule, ...],
+    expiry_s: float,
+    dial: int,
+    host_loop: bool,
+) -> tuple[Any, Supervisor]:
     supervisor = Supervisor(transport, clock=clock)
     app = create_app(
         supervisor=supervisor,
@@ -151,7 +228,43 @@ def _e2e_harness(
         csrf_secret="csrf-test-secret",
         host_loop=host_loop,
     )
-    harness = Harness(
+    return app, supervisor
+
+
+def _e2e_harness(
+    *,
+    action: str = "escalate",
+    risk_class: str = "medium",
+    policies: tuple[PolicyRule, ...] = (),
+    expiry_s: float = 30 * 60,
+    dial: int = 0,
+    host_loop: bool = False,
+) -> E2EHarness:
+    clock = Clock()
+    transport = MockTransport()
+    order: list[str] = []
+    audits: list[tuple[str, str | None, object]] = []
+    device = LeaseDevice(transport, clock, order)
+
+    def on_audit(event: str, request_id: str | None, payload: object) -> None:
+        """Same adapter as scripts/run_broker.py: production append, committed."""
+        name = str(event)
+        audit.append(AuditEvent(name), request_id, payload)
+        audits.append((name, request_id, payload))
+        order.append(f"audit:{name}")
+
+    app, supervisor = _create_app(
+        transport=transport,
+        clock=clock,
+        on_audit=on_audit,
+        action=action,
+        risk_class=risk_class,
+        policies=policies,
+        expiry_s=expiry_s,
+        dial=dial,
+        host_loop=host_loop,
+    )
+    return E2EHarness(
         app=app,
         broker=app.state.broker,
         transport=transport,  # type: ignore[arg-type]
@@ -162,37 +275,26 @@ def _e2e_harness(
         order=order,
         tokens=dict(app.state.tokens),
         csrf_secret=str(app.state.csrf_secret),
+        device=device,
+        on_audit=on_audit,
+        policies=policies,
     )
-    harness.chain_rows = chain_rows  # type: ignore[attr-defined]
-    return harness
 
 
-def _canonical(payload: object) -> str:
-    return json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
-
-
-def _row_hash(
-    previous: str,
-    seq: int,
-    event: str,
-    request_id: str | None,
-    canonical: str,
-) -> str:
-    material = previous + str(seq) + event + (request_id or "") + canonical
-    return sha256(material.encode("utf-8")).hexdigest()
-
-
-def _verify_sealed_chain(
-    rows: list[tuple[int, str, str | None, str, str, str]],
-) -> None:
-    """Check hashes sealed at append time; do not rematerialize from the live list."""
-    previous = GENESIS_HASH
-    for seq, event, request_id, canonical, stored_prev, stored_hash in rows:
-        assert stored_prev == previous
-        assert stored_hash == _row_hash(
-            stored_prev, seq, event, request_id, canonical
-        )
-        previous = stored_hash
+def _restarted_broker(harness: E2EHarness) -> tuple[Any, Supervisor]:
+    """A fresh broker process on the same device, clock, and audit database."""
+    app, supervisor = _create_app(
+        transport=harness.transport,  # type: ignore[arg-type]
+        clock=harness.clock,
+        on_audit=harness.on_audit,
+        action="escalate",
+        risk_class="medium",
+        policies=harness.policies,
+        expiry_s=30 * 60,
+        dial=0,
+        host_loop=False,
+    )
+    return app.state.broker, supervisor
 
 
 def _assert_expected_events(
@@ -239,20 +341,30 @@ def _assert_log_before_act(order: list[str]) -> None:
     _require_precedes(order, "audit:request_created", "audit:warden_verdict")
 
 
+def _stored_audit_rows() -> list[AuditLog]:
+    with session_factory()() as session:
+        return list(session.scalars(select(AuditLog).order_by(AuditLog.seq)))
+
+
 def _assert_audit(
     harness: Harness,
     *,
     expected: Sequence[str] = DEFAULT_AUDIT_PREFIX,
     exact: bool = False,
 ) -> None:
-    """Empty chain fails; a device write requires the audit that precedes it."""
-    chain_rows = getattr(harness, "chain_rows", [])
+    """Production verify_chain over the rows production append committed."""
     assert harness.audits, "audit list is empty"
-    assert chain_rows, "sealed audit chain is empty"
-    live_names = [event for event, _, _ in harness.audits]
-    sealed_names = [row[1] for row in chain_rows]
-    assert live_names == sealed_names
-    _verify_sealed_chain(chain_rows)
+    rows = _stored_audit_rows()
+    assert rows, "audit_log is empty"
+    assert audit.verify_chain() == (True, None)
+    assert [row.seq for row in rows] == list(range(1, len(rows) + 1))
+    assert rows[0].prev_hash == GENESIS_HASH
+    for previous, row in zip(rows, rows[1:], strict=False):
+        assert row.prev_hash == previous.row_hash
+    assert len({row.row_hash for row in rows}) == len(rows)
+    live = [(event, request_id) for event, request_id, _ in harness.audits]
+    assert [(row.event, row.request_id) for row in rows] == live
+    live_names = [event for event, _ in live]
     _assert_expected_events(live_names, expected, exact=exact)
     _assert_log_before_act(harness.order)
 
@@ -266,19 +378,20 @@ def _lcd_text(frames: list[dict[str, object]]) -> str:
 
 
 async def _advance(
-    harness: Harness,
+    harness: E2EHarness,
     seconds: float,
     *,
-    relay: bool = False,
     armed: bool = True,
 ) -> None:
+    """Advance time, let the device loop run, then tick the device state in."""
     harness.clock.advance(seconds)
+    harness.device.poll()
     await harness.broker.on_event(
         TickEvent(
             dial=5,
-            relay=relay,
+            relay=harness.device.contact_closed,
             armed=armed,
-            lease_ms=10_000 if relay else 0,
+            lease_ms=harness.device.lease_ms(),
             btns=0,
             t=int(harness.clock.t * 1000),
         )
@@ -333,7 +446,7 @@ async def _deny_path_never_closes_relay() -> None:
     assert text.startswith("DENIED: ")
     assert not text.startswith("APPROVED:")
     assert _relay_closes(_frames(harness.transport)) == []
-    assert harness.transport.contact_closed is False
+    assert harness.device.contact_closed is False
     row = harness.store.get(str(armed["request_id"]))
     assert row is not None
     assert row.verdict == Verdict.DENIED
@@ -418,7 +531,7 @@ async def _relay_gated_policy_auto_approve_escalates_without_press() -> None:
         armed = await _wait_armed(harness, client)
         assert not task.done()
         assert _relay_closes(_frames(harness.transport)) == []
-        assert harness.transport.contact_closed is False
+        assert harness.device.contact_closed is False
         await _human_deny(harness, str(armed["request_id"]))
         result = await task
     assert _text(result).startswith("DENIED: ")
@@ -498,6 +611,7 @@ async def _no_http_route_resolves_a_request() -> None:
 
 
 def test_broker_killed_link_up_lease_expires() -> None:
+    """T8: once the broker is gone, nothing on the host opens the contact."""
     _run(_broker_killed_link_up_lease_expires())
 
 
@@ -505,36 +619,61 @@ async def _broker_killed_link_up_lease_expires() -> None:
     harness = _e2e_harness(
         policies=(_rule(PolicyAction.ESCALATE, relay_gated=True),),
     )
+    device = harness.device
     async with _mcp_against_http(harness.app, agent_token=harness.agent) as client:
         await _startup(harness)
         task = asyncio.create_task(client.call_tool("request_approval", TOOL_ARGS))
         armed = await _wait_armed(harness, client)
-        await _human_approve(harness, str(armed["request_id"]))
-        result = await task
+        request_id = str(armed["request_id"])
+        await _human_approve(harness, request_id)
+        result = await asyncio.wait_for(task, timeout=3)
         assert _text(result).startswith("APPROVED: ")
-        assert harness.transport.contact_closed is True
-        writes_at_kill = len(harness.transport.writes)
-        assert harness.transport.connected
-        harness.clock.advance(10.0)
-        await harness.broker.on_event(
-            LeaseExpiredEvent(t=int(harness.clock.t * 1000))
-        )
+        assert device.contact_closed is True
+        await _advance(harness, RENEW_S)
+        assert _cmds(_frames(harness.transport)).count("relay_renew") == 1
+        last_renew_at = harness.clock.t
+        await _advance(harness, RENEW_S / 2)
+        assert device.contact_closed is True
+
+    killed_at = harness.clock.t
+    writes_at_kill = len(harness.transport.writes)
+    audits_at_kill = len(harness.audits)
     assert harness.transport.connected
-    after_kill = _frames(harness.transport)[writes_at_kill:]
-    assert not any(
-        frame.get("cmd") == "relay" and frame.get("closed") is False
-        for frame in after_kill
-    )
-    assert not any(frame.get("cmd") == "relay_renew" for frame in after_kill)
-    lease_audits = [
-        payload
-        for event, _, payload in harness.audits
+    assert device.emitted_lease_expired() == 0
+    opened_at: float | None = None
+    while harness.clock.t < killed_at + LEASE_S + 1.0:
+        harness.clock.advance(0.25)
+        device.poll()
+        if not device.contact_closed:
+            opened_at = harness.clock.t
+            break
+    assert opened_at is not None, "contact stayed closed with the broker dead"
+    assert killed_at < opened_at <= killed_at + LEASE_S
+    assert opened_at == last_renew_at + LEASE_S
+    assert device.lease_opened_at == [opened_at]
+    assert len(harness.transport.writes) == writes_at_kill
+    assert len(harness.audits) == audits_at_kill
+    assert device.emitted_lease_expired() == 1
+    assert harness.transport.connected
+
+    restarted, supervisor = _restarted_broker(harness)
+    await restarted.startup()
+    await supervisor.serve_link(restarted.feed_line)
+    assert device.emitted_lease_expired() == 0
+    lease_rows = [
+        (request, payload)
+        for event, request, payload in harness.audits[audits_at_kill:]
         if event == AuditEvent.LEASE_EXPIRED
     ]
-    assert lease_audits
-    row = harness.store.get(str(armed["request_id"]))
+    assert len(lease_rows) == 1
+    assert lease_rows[0][0] is None
+    assert device.contact_closed is False
+    assert device.lease_opened_at == [opened_at]
+    assert restarted.store.pending_count() == 0
+    row = harness.store.get(request_id)
     assert row is not None
     assert row.verdict == Verdict.APPROVED
+    assert row.decided_by == DecidedBy.HUMAN
     _assert_audit(
         harness,
         expected=(
@@ -554,33 +693,76 @@ async def _relay_gated_happy_path_cycle() -> None:
     harness = _e2e_harness(
         policies=(_rule(PolicyAction.ESCALATE, relay_gated=True),),
     )
+    device = harness.device
     async with _mcp_against_http(harness.app, agent_token=harness.agent) as client:
         await _startup(harness)
         task = asyncio.create_task(client.call_tool("request_approval", TOOL_ARGS))
         armed = await _wait_armed(harness, client)
         await _human_approve(harness, str(armed["request_id"]))
         result = await asyncio.wait_for(task, timeout=3)
+        released_at = harness.clock.t
         assert _text(result).startswith("APPROVED: ")
-        assert harness.transport.contact_closed is True
-        assert _relay_closes(_frames(harness.transport))
-        await _advance(harness, 3.0, relay=True)
-        await _advance(harness, 3.0, relay=True)
-        await _advance(harness, 4.0, relay=True)
-        cmds = _cmds(_frames(harness.transport))
-        assert cmds.count("relay_renew") >= 2
-        assert harness.transport.contact_closed is True
-        await _advance(harness, 50.0, relay=True)
-    assert harness.transport.contact_closed is False
+        assert device.contact_closed is True
+        assert device.lease_deadline is not None
+        closed_at = device.lease_deadline - LEASE_S
+        assert released_at - closed_at < RENEW_S
+        frames = _frames(harness.transport)
+        assert len(_relay_closes(frames)) == 1
+        close_index = frames.index(_relay_closes(frames)[0])
+        assert "relay_renew" not in _cmds(frames)
+        assert not any(
+            frame.get("cmd") == "relay" and frame.get("closed") is False
+            for frame in frames[close_index:]
+        )
+        renewed_at: list[float] = []
+        while harness.clock.t + RENEW_S < closed_at + DWELL_S:
+            before = _cmds(_frames(harness.transport)).count("relay_renew")
+            await _advance(harness, RENEW_S)
+            assert device.contact_closed is True
+            if _cmds(_frames(harness.transport)).count("relay_renew") > before:
+                renewed_at.append(harness.clock.t - closed_at)
+        assert renewed_at == [RENEW_S * step for step in range(1, 20)]
+        assert [offset for offset in renewed_at if offset > LEASE_S]
+        assert max(renewed_at) < DWELL_S
+        assert device.lease_opened_at == []
+        await _advance(harness, closed_at + DWELL_S - harness.clock.t)
+        assert device.contact_closed is False
+        assert device.lease_opened_at == []
+        assert device.emitted_lease_expired() == 0
     frames = _frames(harness.transport)
-    assert any(
-        frame.get("cmd") == "relay" and frame.get("closed") is False
-        for frame in frames
-    )
-    assert "disarm" in _cmds(frames)
-    opened = [
-        event for event, _, _ in harness.audits if event == AuditEvent.RELAY_OPENED
+    opens = [
+        index
+        for index, frame in enumerate(frames)
+        if frame.get("cmd") == "relay"
+        and frame.get("closed") is False
+        and index > close_index
     ]
-    assert opened
+    assert len(opens) == 1
+    open_index = opens[0]
+    renews = [
+        index for index, frame in enumerate(frames) if frame["cmd"] == "relay_renew"
+    ]
+    assert len(renews) == len(renewed_at)
+    assert all(close_index < index < open_index for index in renews)
+    assert [
+        index
+        for index, frame in enumerate(frames)
+        if frame["cmd"] == "disarm" and index > open_index
+    ]
+    order = harness.order
+    close_pos = order.index("write:relay:true")
+    open_pos = next(
+        index
+        for index, item in enumerate(order)
+        if item == "write:relay:false" and index > close_pos
+    )
+    opened_pos = order.index("audit:relay_opened")
+    disarm_pos = next(
+        index
+        for index, item in enumerate(order)
+        if item == "write:disarm" and index > opened_pos
+    )
+    assert close_pos < open_pos < opened_pos < disarm_pos
     row = harness.store.get(str(armed["request_id"]))
     assert row is not None
     assert row.verdict == Verdict.APPROVED
@@ -691,7 +873,7 @@ async def _link_loss_mid_request_is_link_lost() -> None:
     assert row.verdict == Verdict.LINK_LOST
     assert row.verdict != Verdict.DENIED
     assert row.decided_by == DecidedBy.SYSTEM
-    assert harness.transport.contact_closed is False
+    assert harness.device.contact_closed is False
     assert _relay_closes(_frames(harness.transport)) == []
     _assert_audit(harness)
 
@@ -794,7 +976,7 @@ async def _mismatched_req_button_does_not_close_relay() -> None:
         await harness.broker.pump()
         assert not task.done()
         assert _relay_closes(_frames(harness.transport)) == []
-        assert harness.transport.contact_closed is False
+        assert harness.device.contact_closed is False
         row = harness.store.get(request_id)
         assert row is not None
         assert row.verdict is None

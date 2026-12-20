@@ -128,10 +128,13 @@ def _seed_test_url() -> str | None:
 def migrated_engine() -> Iterator[Engine]:
     url = _seed_test_url()
     if url is None:
-        pytest.skip(
+        reason = (
             "needs AIRGAP_TEST_DATABASE_URL (or a non-demo DATABASE_URL) "
             "postgresql+pg8000://; refuses the DEMO.md DSN"
         )
+        if os.environ.get("AIRGAP_REQUIRE_TEST_DATABASE"):
+            pytest.fail(reason)
+        pytest.skip(reason)
     previous = os.environ.get("DATABASE_URL")
     os.environ["DATABASE_URL"] = url
     application_engine.cache_clear()
