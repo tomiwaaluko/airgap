@@ -16,6 +16,7 @@ from sqlalchemy import select, text
 from test_broker import (
     UI_ORIGIN,
     Harness,
+    InlineExecutor,
     _auth,
     _client,
     _human_approve,
@@ -227,6 +228,7 @@ def _create_app(
         expiry_s=expiry_s,
         csrf_secret="csrf-test-secret",
         host_loop=host_loop,
+        triage_executor=InlineExecutor(),
     )
     return app, supervisor
 
@@ -876,6 +878,10 @@ async def _link_loss_mid_request_is_link_lost() -> None:
     assert harness.device.contact_closed is False
     assert _relay_closes(_frames(harness.transport)) == []
     _assert_audit(harness)
+    stored = [(item.event, item.request_id) for item in _stored_audit_rows()]
+    safe_at = stored.index((AuditEvent.SAFE_STATE, None))
+    released_at = stored.index((AuditEvent.RESOLVED, row.id))
+    assert safe_at < released_at
 
 
 def test_high_risk_readability_t1() -> None:

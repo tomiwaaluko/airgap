@@ -573,3 +573,25 @@ def _tool_results(call: dict[str, Any]) -> list[dict[str, Any]]:
     content = last["content"]
     assert isinstance(content, list)
     return [block for block in content if block["type"] == "tool_result"]
+
+
+@pytest.mark.parametrize("risk_class", ["catastrophic", "", "MEDIUM"])
+def test_unknown_risk_class_is_recorded_high_never_medium(risk_class: str) -> None:
+    """Unknown is not medium: medium would put actor text on the LCD."""
+    client = ScriptedClient(
+        [_text_message(_proposal_json("escalate", risk_class=risk_class))]
+    )
+
+    result, store = _triage(client)
+
+    assert result.assessment.risk_class == "high"
+    assert store.assessments[0].risk_class == "high"
+
+
+def test_warden_unavailable_records_high_risk_and_escalates() -> None:
+    client = ScriptedClient([RuntimeError("anthropic unreachable")])
+
+    result, _ = _triage(client)
+
+    assert result.proposal is PolicyAction.ESCALATE
+    assert result.assessment.risk_class == "high"

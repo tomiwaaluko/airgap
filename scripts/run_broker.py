@@ -74,6 +74,7 @@ def policy_rules_from_rows(rows: Sequence[object]) -> list[PolicyRule]:
                 min_dial=int(row.min_dial),
                 action=_action(row.action),
                 relay_gated=bool(row.relay_gated),
+                dwell_s=int(row.dwell_s),
             )
         )
     return rules

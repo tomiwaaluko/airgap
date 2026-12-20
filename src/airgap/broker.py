@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import functools
+import logging
 import secrets
 import time
 from collections import defaultdict, deque
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from concurrent.futures import Executor, ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 
 from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from airgap.policy import PolicyRule, matches_tool
@@ -23,11 +27,11 @@ from airgap.protocol import (
     FlagCommand,
     IdAllocator,
     LcdCommand,
+    LeaseExpiredEvent,
     LedCommand,
     RelayCommand,
     TickEvent,
     ToneCommand,
-    decode,
 )
 from airgap.supervisor import Supervisor, SupervisorRejection
 from airgap.vocab import (
@@ -38,7 +42,7 @@ from airgap.vocab import (
     TonePattern,
     Verdict,
 )
-from airgap.warden import DecisionHistoryEntry, TriageRequest, Warden
+from airgap.warden import DecisionHistoryEntry, TriageRequest, TriageResult, Warden
 
 BIND_HOST = "127.0.0.1"
 DEFAULT_EXPIRY_S = 30 * 60
@@ -58,6 +62,9 @@ _UI_READS = frozenset(
     }
 )
 _UI_WRITES = frozenset({("PUT", "/policies/{pattern}")})
+_ACTION_ON_LCD_RISK = frozenset({"low", "medium"})
+
+_log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -154,9 +161,14 @@ class Broker:
         store: RequestStore | None = None,
         csrf_secret: str | None = None,
         tokens: Mapping[str, str] | None = None,
+        triage_executor: Executor | None = None,
     ) -> None:
         self.supervisor = supervisor
         self._warden = warden
+        self._owns_triage_executor = triage_executor is None
+        self._triage_executor = triage_executor or ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="airgap-warden"
+        )
         self._on_audit = on_audit
         self._clock = clock
         self._dial = dial
@@ -176,7 +188,7 @@ class Broker:
                 min_dial=rule.min_dial,
                 action=rule.action,
                 relay_gated=rule.relay_gated,
-                dwell_s=60,
+                dwell_s=rule.dwell_s,
             )
             for rule in policies
         ]
@@ -260,11 +272,21 @@ class Broker:
             self._on_human_deny(ev)
 
     async def feed_line(self, line: bytes) -> None:
-        decoded = decode(line)
-        if isinstance(decoded, (BootEvent, ButtonEvent, TickEvent)):
+        decoded = await self.supervisor.ingest_line(line)
+        if isinstance(decoded, (BootEvent, ButtonEvent, LeaseExpiredEvent, TickEvent)):
             await self.on_event(decoded)
-            return
-        await self.supervisor.feed_line(line)
+
+    def close(self) -> None:
+        if self._owns_triage_executor:
+            self._triage_executor.shutdown(wait=False, cancel_futures=True)
+
+    async def fail_safe(self, reason: str) -> None:
+        """Rule 5 backstop for an exception nothing else handled."""
+        _log.exception("entering safe state: %s", reason)
+        try:
+            await self.supervisor.enter_safe_state(reason)
+        except Exception:
+            _log.exception("safe state entry raised during %s", reason)
 
     async def request_approval(self, body: ApprovalIn) -> ApprovalOut:
         async with self._lock:
@@ -295,18 +317,7 @@ class Broker:
             },
         )
         matched = self._match_policy(row.tool_name)
-        triage = self._warden.triage(
-            TriageRequest(
-                request_id=row.id,
-                actor=row.actor,
-                tool_name=row.tool_name,
-                tool_args=row.tool_args,
-                justification=row.justification,
-            ),
-            dial=self._dial,
-            policies=self._policy_rules(),
-            history=self._history(),
-        )
+        triage = await self._run_triage(row)
         row.risk_class = triage.assessment.risk_class
         row.reasoning = triage.assessment.reasoning
         if matched is not None:
@@ -356,12 +367,44 @@ class Broker:
             )
             return _approval_out(row)
 
+        if not self.supervisor.healthy:
+            self._finalize(
+                row, Verdict.LINK_LOST, DecidedBy.SYSTEM, "link lost", audit=True
+            )
+            return _approval_out(row)
         self.supervisor.track_pending(row.id)
         async with self._lock:
             self._queue.append(row.id)
-        await self._try_arm_next()
+        try:
+            await self._try_arm_next()
+        except Exception:
+            await self.fail_safe("arming raised")
         await row.event.wait()
         return _approval_out(row)
+
+    async def _run_triage(self, row: StoredRequest) -> TriageResult:
+        """Off the loop, so the watchdog and lease renewal keep running.
+
+        The default executor has one worker: triage stays serial, as it was on
+        the loop, so the Warden's shared DB session never sees two threads.
+        Inputs are snapshotted here, on the loop, before the thread starts.
+        """
+        return await asyncio.get_running_loop().run_in_executor(
+            self._triage_executor,
+            functools.partial(
+                self._warden.triage,
+                TriageRequest(
+                    request_id=row.id,
+                    actor=row.actor,
+                    tool_name=row.tool_name,
+                    tool_args=row.tool_args,
+                    justification=row.justification,
+                ),
+                dial=self._dial,
+                policies=self._policy_rules(),
+                history=self._history(),
+            ),
+        )
 
     async def drive_arm(self, request_id: str) -> None:
         """Mint a fresh short code and drive LCD/LED/flag/tone/arm for this id."""
@@ -402,19 +445,25 @@ class Broker:
                 try:
                     await self._drive_arm_locked(request_id)
                 except SupervisorRejection:
-                    return
+                    if self.supervisor.healthy:
+                        return
+                    self._finalize(
+                        row,
+                        Verdict.LINK_LOST,
+                        DecidedBy.SYSTEM,
+                        "link lost",
+                        audit=True,
+                    )
+                    continue
                 return
 
     async def _send_armed_actuators(self, row: StoredRequest) -> None:
-        if row.risk_class == "high":
-            lcd = LcdCommand(
-                id=self._ids.next(),
-                l1=row.short_code or "",
-                l2="SEE READER",
-            )
-            led = LedState.RED
-            tone_n = 3
-        else:
+        """Only known low or medium risk earns the action on the LCD.
+
+        Anything else, including an unknown class from a broken Warden, gets
+        the high-risk display, which never carries actor-written text.
+        """
+        if row.risk_class in _ACTION_ON_LCD_RISK:
             lcd = LcdCommand(
                 id=self._ids.next(),
                 l1=row.tool_name,
@@ -422,6 +471,14 @@ class Broker:
             )
             led = LedState.AMBER
             tone_n = 1
+        else:
+            lcd = LcdCommand(
+                id=self._ids.next(),
+                l1=row.short_code or "",
+                l2="SEE READER",
+            )
+            led = LedState.RED
+            tone_n = 3
         await self.supervisor.send(lcd)
         await self.supervisor.send(LedCommand(id=self._ids.next(), state=led))
         await self.supervisor.send(FlagCommand(id=self._ids.next(), up=True))
@@ -505,18 +562,32 @@ class Broker:
         *,
         audit: bool,
     ) -> None:
+        """An unaudited approval never releases a caller (F8).
+
+        An unaudited refusal still does, or its caller would block forever.
+        """
         if row.verdict is not None:
             return
         if audit:
-            self._audit(
-                AuditEvent.RESOLVED,
-                row.id,
-                {
-                    "verdict": verdict,
-                    "decided_by": decided_by,
-                    "reason": reason,
-                },
-            )
+            try:
+                self._audit(
+                    AuditEvent.RESOLVED,
+                    row.id,
+                    {
+                        "verdict": verdict,
+                        "decided_by": decided_by,
+                        "reason": reason,
+                    },
+                )
+            except Exception:
+                if verdict != Verdict.APPROVED:
+                    self._release(row, verdict, decided_by, reason)
+                raise
+        self._release(row, verdict, decided_by, reason)
+
+    def _release(
+        self, row: StoredRequest, verdict: str, decided_by: str, reason: str
+    ) -> None:
         now = self._clock()
         row.verdict = str(verdict)
         row.decided_by = str(decided_by)
@@ -533,9 +604,10 @@ class Broker:
             await self.supervisor.send(DisarmCommand(id=self._ids.next()))
         except SupervisorRejection:
             pass
-        self.supervisor.disarm()
-        self._armed_id = None
-        self._hold_arm_until = self._clock() + ARM_DEAD_TIME_S
+        finally:
+            self.supervisor.disarm()
+            self._armed_id = None
+            self._hold_arm_until = self._clock() + ARM_DEAD_TIME_S
 
     def _rate_limited(self, tool_name: str, actor: str) -> bool:
         times = self._rates[(tool_name, actor)]
@@ -582,6 +654,7 @@ class Broker:
                 min_dial=row.min_dial,
                 action=row.action,
                 relay_gated=row.relay_gated,
+                dwell_s=row.dwell_s,
             )
             for row in self._policies
         ]
@@ -666,17 +739,20 @@ class Broker:
     def upsert_policy(
         self, pattern: str, update: PolicyUpdate, *, updated_by: str
     ) -> None:
-        self._policies = [row for row in self._policies if row.tool_pattern != pattern]
-        self._policies.append(
-            _PolicyRow(
-                tool_pattern=pattern,
-                min_dial=update.min_dial,
-                action=update.action,
-                relay_gated=update.relay_gated,
-                dwell_s=update.dwell_s,
-                updated_by=updated_by,
-            )
+        """Edit in place: first match wins, so a save must not move the row."""
+        replacement = _PolicyRow(
+            tool_pattern=pattern,
+            min_dial=update.min_dial,
+            action=update.action,
+            relay_gated=update.relay_gated,
+            dwell_s=update.dwell_s,
+            updated_by=updated_by,
         )
+        for index, row in enumerate(self._policies):
+            if row.tool_pattern == pattern:
+                self._policies[index] = replacement
+                return
+        self._policies.append(replacement)
 
     def audit_payload(self) -> dict[str, object]:
         return {
@@ -829,16 +905,27 @@ def _host_pump_delay_s(clock: Callable[[], float]) -> float:
     return 0.0
 
 
+class SerialLinkEnded(ConnectionError):
+    """The device line stream finished: Rule 5's unexpected EOF."""
+
+
 async def _run_host_loop(broker: Broker) -> None:
-    """uvicorn never calls pump; this task is the production watchdog and wire drain."""
+    """uvicorn never calls pump; this task is the production watchdog and wire drain.
+
+    Any exception, or the wire drain ending, is a Rule 5 trigger. Letting it
+    escape would kill the watchdog silently and leave callers blocked.
+    """
     serve = asyncio.create_task(broker.supervisor.serve_link(broker.feed_line))
     try:
         while True:
             await broker.pump()
             if serve.done():
-                await serve
+                serve.result()
+                raise SerialLinkEnded("device line stream ended")
             delay = _host_pump_delay_s(broker._clock)
             await asyncio.sleep(delay)
+    except Exception:
+        await broker.fail_safe("host loop failed")
     finally:
         if not serve.done():
             serve.cancel()
@@ -860,6 +947,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             task.cancel()
             with suppress(asyncio.CancelledError):
                 await task
+        broker.close()
 
 
 def create_app(
@@ -876,6 +964,7 @@ def create_app(
     csrf_secret: str | None = None,
     tokens: Mapping[str, str] | None = None,
     host_loop: bool = False,
+    triage_executor: Executor | None = None,
 ) -> FastAPI:
     """Build a FastAPI app with injected doubles; tokens are minted if omitted."""
 
@@ -891,6 +980,7 @@ def create_app(
         store=store,
         csrf_secret=csrf_secret,
         tokens=tokens,
+        triage_executor=triage_executor,
     )
 
     app = FastAPI(
@@ -900,6 +990,13 @@ def create_app(
         openapi_url=None,
         lifespan=_lifespan,
     )
+
+    async def _unhandled(request: Request, exc: Exception) -> JSONResponse:
+        del request, exc
+        await broker.fail_safe("unhandled exception in a request handler")
+        return JSONResponse({"detail": "internal error"}, status_code=500)
+
+    app.add_exception_handler(Exception, _unhandled)
     app.state.broker = broker
     app.state.host_loop = host_loop
     app.state.tokens = dict(broker.tokens_by_scope)

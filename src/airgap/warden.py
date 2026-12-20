@@ -456,9 +456,10 @@ def _as_str(value: object, default: str) -> str:
 
 
 def _risk_class(value: object) -> str:
+    """Unknown risk is not medium risk: it must not earn the action on the LCD."""
     if isinstance(value, str) and value in _VALID_RISK:
         return value
-    return "medium"
+    return "high"
 
 
 def _elapsed_ms(started: float) -> int:

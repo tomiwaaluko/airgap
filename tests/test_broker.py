@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+import threading
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from concurrent.futures import Executor, Future
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -14,8 +16,9 @@ from test_warden import RecordingSession, StubMessage, _proposal_json, _text_mes
 
 from airgap.broker import BIND_HOST, ApprovalIn, RequestStore, StoredRequest, create_app
 from airgap.policy import PolicyRule
-from airgap.protocol import BootEvent, ButtonEvent, TickEvent
+from airgap.protocol import Ack, BootEvent, ButtonEvent, TickEvent
 from airgap.supervisor import Supervisor
+from airgap.transport import AckTimeout
 from airgap.vocab import AuditEvent, DecidedBy, PolicyAction, Verdict
 from airgap.warden import Warden
 
@@ -63,6 +66,24 @@ def _cmds(frames: Sequence[Mapping[str, object]]) -> list[str]:
     return [str(frame["cmd"]) for frame in frames]
 
 
+class InlineExecutor(Executor):
+    """Run triage on the loop thread so queue-order assertions stay deterministic.
+
+    Production triage runs on a worker thread; the tests that prove the event
+    loop stays live during triage build their broker without this executor.
+    """
+
+    def submit(
+        self, fn: Callable[..., Any], /, *args: Any, **kwargs: Any
+    ) -> Future[Any]:
+        future: Future[Any] = Future()
+        try:
+            future.set_result(fn(*args, **kwargs))
+        except BaseException as exc:
+            future.set_exception(exc)
+        return future
+
+
 class RepeatClient:
     """Return the same proposal on every Messages API call."""
 
@@ -106,9 +127,13 @@ def _harness(
     expiry_s: float = 30 * 60,
     dial: int = 0,
     host_loop: bool = False,
+    warden: Warden | None = None,
+    inline_triage: bool = True,
+    transport: AutoAckTransport | None = None,
+    on_audit_hook: Callable[[str], None] | None = None,
 ) -> Harness:
     clock = Clock()
-    transport = AutoAckTransport()
+    transport = transport or AutoAckTransport()
     order: list[str] = []
     audits: list[tuple[str, str | None, object]] = []
     original_write = transport.write
@@ -122,13 +147,15 @@ def _harness(
 
     def on_audit(event: str, request_id: str | None, payload: object) -> None:
         name = str(event)
+        if on_audit_hook is not None:
+            on_audit_hook(name)
         audits.append((name, request_id, payload))
         order.append(f"audit:{name}")
 
     supervisor = Supervisor(transport, clock=clock)
     app = create_app(
         supervisor=supervisor,
-        warden=_warden(action, risk_class=risk_class),
+        warden=warden or _warden(action, risk_class=risk_class),
         on_audit=on_audit,
         clock=clock,
         policies=policies,
@@ -138,6 +165,7 @@ def _harness(
         store=store,
         csrf_secret="csrf-test-secret",
         host_loop=host_loop,
+        triage_executor=InlineExecutor() if inline_triage else None,
     )
     return Harness(
         app=app,
@@ -851,3 +879,396 @@ async def _auth_401() -> None:
         assert health.status_code == 200
         assert health.json()["ok"] is True
         assert health.json()["link"] in {"up", "down"}
+
+
+
+def _safe_state_payloads(harness: Harness) -> list[object]:
+    return [
+        payload
+        for event, _, payload in harness.audits
+        if event == AuditEvent.SAFE_STATE
+    ]
+
+
+def _lcd_frames(harness: Harness, since: int) -> list[dict[str, object]]:
+    return [
+        frame
+        for frame in _frames(harness.transport)[since:]
+        if frame.get("cmd") == "lcd"
+    ]
+
+
+class LinkTransport(AutoAckTransport):
+    """A wire drain that blocks until told to fail or to end (EOF)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.error: BaseException | None = None
+        self.ended: asyncio.Event | None = None
+
+    def end(self, error: BaseException | None = None) -> None:
+        self.error = error
+        assert self.ended is not None
+        self.ended.set()
+
+    async def read_lines(self) -> AsyncIterator[bytes]:
+        self.ended = asyncio.Event()
+        await self.ended.wait()
+        if self.error is not None:
+            raise self.error
+        return
+        yield b""
+
+
+class AckFailTransport(AutoAckTransport):
+    """Times out one non-relay command, as a garbled ack line would."""
+
+    def __init__(self, fail_cmd: str) -> None:
+        super().__init__()
+        self.fail_cmd = fail_cmd
+
+    async def write(self, frame: bytes) -> Ack:
+        payload = json.loads(frame.decode("ascii"))
+        if payload.get("cmd") == self.fail_cmd:
+            self.writes.append(frame)
+            raise AckTimeout(f"command {payload['id']} was not acknowledged")
+        return await super().write(frame)
+
+
+def _safe_actuators_after(harness: Harness, since: int) -> bool:
+    frames = _frames(harness.transport)[since:]
+    return (
+        any(f.get("cmd") == "relay" and f.get("closed") is False for f in frames)
+        and any(f.get("cmd") == "led" and f.get("state") == "red" for f in frames)
+        and any(f.get("cmd") == "flag" and f.get("up") is True for f in frames)
+    )
+
+
+def test_host_loop_serial_error_enters_safe_state_and_releases_link_lost() -> None:
+    _run(_host_loop_link_failure(OSError("serial port vanished")))
+
+
+def test_host_loop_serial_eof_enters_safe_state_and_releases_link_lost() -> None:
+    _run(_host_loop_link_failure(None))
+
+
+async def _host_loop_link_failure(error: BaseException | None) -> None:
+    transport = LinkTransport()
+    harness = _harness(transport=transport, host_loop=True)
+    async with harness.app.router.lifespan_context(harness.app):
+        task = asyncio.create_task(
+            harness.broker.request_approval(ApprovalIn.model_validate(AGENT_BODY))
+        )
+        await _wait_for(lambda: harness.broker.armed_id is not None)
+        await _wait_for(lambda: transport.ended is not None)
+        before = len(transport.writes)
+        transport.end(error)
+        await _wait_for(task.done)
+        out = task.result()
+        assert out.verdict == Verdict.LINK_LOST
+        assert out.decided_by == DecidedBy.SYSTEM
+        assert harness.supervisor.healthy is False
+        assert _safe_state_payloads(harness)
+        assert _safe_actuators_after(harness, before)
+
+
+def test_ack_timeout_while_arming_releases_link_lost_instead_of_raising() -> None:
+    _run(_ack_timeout_while_arming())
+
+
+async def _ack_timeout_while_arming() -> None:
+    harness = _harness(transport=AckFailTransport("lcd"))
+    await _startup(harness)
+    out = await harness.broker.request_approval(ApprovalIn.model_validate(AGENT_BODY))
+    assert out.verdict == Verdict.LINK_LOST
+    assert out.decided_by == DecidedBy.SYSTEM
+    assert harness.supervisor.healthy is False
+    assert _safe_state_payloads(harness)
+
+
+def test_unhandled_request_handler_exception_enters_safe_state() -> None:
+    _run(_unhandled_handler_exception())
+
+
+async def _unhandled_handler_exception() -> None:
+    failing = {"request_created": False}
+
+    def hook(name: str) -> None:
+        if failing["request_created"] and name == AuditEvent.REQUEST_CREATED:
+            raise RuntimeError("audit store unavailable")
+
+    harness = _harness(on_audit_hook=hook)
+    async with _client(harness) as client:
+        await _startup(harness)
+        first = asyncio.create_task(_post_approval(client, harness.agent))
+        await _wait_armed(harness, client)
+        failing["request_created"] = True
+        try:
+            await _post_approval(client, harness.agent)
+        except RuntimeError:
+            pass
+        await _wait_for(first.done)
+        body = first.result().json()
+        assert body["verdict"] == Verdict.LINK_LOST
+        assert body["decided_by"] == DecidedBy.SYSTEM
+        assert harness.supervisor.healthy is False
+
+
+class ThreadProbeClient:
+    """Records the triage thread and can hold triage open on a threading.Event."""
+
+    def __init__(self, message: StubMessage, release: threading.Event | None) -> None:
+        self.messages = self
+        self._message = message
+        self.release = release
+        self.entered = threading.Event()
+        self.threads: list[int] = []
+        self.released_in_time: list[bool] = []
+
+    def create(self, **kwargs: Any) -> StubMessage:
+        del kwargs
+        self.threads.append(threading.get_ident())
+        self.entered.set()
+        if self.release is not None:
+            self.released_in_time.append(self.release.wait(timeout=5))
+        return self._message
+
+
+def test_triage_runs_off_the_event_loop_thread() -> None:
+    _run(_triage_off_loop_thread())
+
+
+async def _triage_off_loop_thread() -> None:
+    client = ThreadProbeClient(_text_message(_proposal_json("escalate")), None)
+    harness = _harness(
+        warden=Warden(client, RecordingSession()),
+        inline_triage=False,
+        policies=(_rule(PolicyAction.BLOCK),),
+    )
+    await _startup(harness)
+    out = await asyncio.wait_for(
+        harness.broker.request_approval(ApprovalIn.model_validate(AGENT_BODY)),
+        timeout=5,
+    )
+    assert out.verdict == Verdict.DENIED
+    assert out.decided_by == DecidedBy.POLICY
+    assert client.threads and client.threads[0] != threading.get_ident()
+
+
+def test_event_loop_keeps_pumping_while_triage_is_blocked() -> None:
+    """A slow Warden must not starve the watchdog and lease renewal on the loop."""
+    _run(_loop_live_during_triage())
+
+
+async def _loop_live_during_triage() -> None:
+    release = threading.Event()
+    client = ThreadProbeClient(_text_message(_proposal_json("escalate")), release)
+    harness = _harness(
+        warden=Warden(client, RecordingSession()),
+        inline_triage=False,
+        policies=(_rule(PolicyAction.BLOCK),),
+    )
+    await _startup(harness)
+    task = asyncio.create_task(
+        harness.broker.request_approval(ApprovalIn.model_validate(AGENT_BODY))
+    )
+    assert await asyncio.to_thread(client.entered.wait, 5)
+    await harness.broker.on_event(_tick(t=500))
+    await harness.broker.pump()
+    release.set()
+    out = await asyncio.wait_for(task, timeout=5)
+    assert client.released_in_time == [True]
+    assert out.verdict == Verdict.DENIED
+
+
+_TICK_LINE = (
+    b'{"ev":"tick","dial":5,"relay":false,"armed":false,"lease_ms":0,"btns":0,"t":%d}\n'
+)
+
+
+def test_valid_lines_between_garbage_reset_the_unparseable_count() -> None:
+    _run(_unparseable_count_resets())
+
+
+async def _unparseable_count_resets() -> None:
+    harness = _harness()
+    await _startup(harness)
+    for index in range(3):
+        await harness.broker.feed_line(b"not-json\n")
+        await harness.broker.feed_line(_TICK_LINE % (200 + index))
+    assert harness.supervisor.healthy is True
+    for _ in range(3):
+        await harness.broker.feed_line(b"\xff\n")
+    assert harness.supervisor.healthy is False
+
+
+def test_request_after_safe_state_is_link_lost_without_an_armed_audit() -> None:
+    _run(_request_after_safe_state())
+
+
+async def _request_after_safe_state() -> None:
+    harness = _harness()
+    await _startup(harness)
+    harness.clock.advance(3.001)
+    await harness.broker.pump()
+    assert harness.supervisor.healthy is False
+    writes = len(harness.transport.writes)
+    task = asyncio.create_task(
+        harness.broker.request_approval(ApprovalIn.model_validate(AGENT_BODY))
+    )
+    await _wait_for(task.done)
+    out = task.result()
+    assert out.verdict == Verdict.LINK_LOST
+    assert out.decided_by == DecidedBy.SYSTEM
+    assert not [
+        event
+        for event, request_id, _ in harness.audits
+        if event == AuditEvent.ARMED and request_id == out.request_id
+    ]
+    assert "arm" not in _cmds(_frames(harness.transport)[writes:])
+    assert harness.broker.armed_id is None
+
+
+def test_policy_dwell_s_is_used_not_forced_to_sixty() -> None:
+    _run(_policy_dwell_used())
+
+
+async def _policy_dwell_used() -> None:
+    rule = PolicyRule(
+        tool_pattern="*",
+        min_dial=10,
+        action=PolicyAction.ESCALATE,
+        relay_gated=True,
+        dwell_s=6,
+    )
+    harness = _harness(policies=(rule,))
+    assert harness.broker.policies_payload()["policies"][0]["dwell_s"] == 6
+    await _startup(harness)
+    task = asyncio.create_task(
+        harness.broker.request_approval(ApprovalIn.model_validate(AGENT_BODY))
+    )
+    armed = await _wait_armed(harness, cast(AsyncClient, None))
+    await _human_approve(harness, str(armed["request_id"]))
+    assert (await task).verdict == Verdict.APPROVED
+    frames = _frames(harness.transport)
+    close_at = max(
+        i
+        for i, f in enumerate(frames)
+        if f.get("cmd") == "relay" and f.get("closed") is True
+    )
+    for _ in range(2):
+        harness.clock.advance(3.0)
+        await harness.broker.on_event(
+            _tick(t=int(harness.clock.t * 1000) + 10_000, armed=True)
+        )
+    after = _frames(harness.transport)[close_at:]
+    assert any(f.get("cmd") == "relay" and f.get("closed") is False for f in after)
+
+
+class RaisingClient:
+    def __init__(self) -> None:
+        self.messages = self
+
+    def create(self, **kwargs: Any) -> StubMessage:
+        del kwargs
+        raise RuntimeError("anthropic unreachable")
+
+
+def _assert_high_risk_display(harness: Harness, since: int) -> None:
+    armed = harness.broker.pending_payload()["armed"]
+    assert armed is not None
+    lcds = _lcd_frames(harness, since)
+    assert lcds == [
+        {
+            "id": lcds[0]["id"],
+            "cmd": "lcd",
+            "l1": armed["short_code"],
+            "l2": "SEE READER",
+        }
+    ]
+    text = json.dumps(lcds)
+    assert str(AGENT_BODY["tool_name"]) not in text
+    assert str(AGENT_BODY["justification"]) not in text
+    assert any(
+        f.get("cmd") == "led" and f.get("state") == "red"
+        for f in _frames(harness.transport)[since:]
+    )
+
+
+def test_unknown_or_unusable_risk_class_gets_the_high_risk_lcd() -> None:
+    for risk_class in ("catastrophic", "", "blocked"):
+        _run(_risk_display(_harness(risk_class=risk_class)))
+
+
+def test_warden_unavailable_gets_the_high_risk_lcd() -> None:
+    _run(_risk_display(_harness(warden=Warden(RaisingClient(), RecordingSession()))))
+
+
+async def _risk_display(harness: Harness) -> None:
+    await _startup(harness)
+    since = len(harness.transport.writes)
+    task = asyncio.create_task(
+        harness.broker.request_approval(ApprovalIn.model_validate(AGENT_BODY))
+    )
+    await _wait_armed(harness, cast(AsyncClient, None))
+    _assert_high_risk_display(harness, since)
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+
+
+def test_saving_an_existing_policy_keeps_its_match_position() -> None:
+    _run(_upsert_in_place())
+
+
+async def _upsert_in_place() -> None:
+    harness = _harness(
+        policies=(
+            _rule(PolicyAction.ESCALATE, pattern="db.*"),
+            _rule(PolicyAction.BLOCK, pattern="db.drop_*"),
+        )
+    )
+    async with _client(harness) as client:
+        await _startup(harness)
+        response = await client.put(
+            "/policies/db.*",
+            json={"action": "escalate", "min_dial": 10, "relay_gated": False},
+            headers=_auth(
+                harness.ui,
+                Origin=UI_ORIGIN,
+                **{"X-CSRF-Token": harness.csrf_secret},
+            ),
+        )
+        assert response.status_code == 200
+        patterns = [row["tool_pattern"] for row in response.json()["policies"]]
+        assert patterns == ["db.*", "db.drop_*"]
+
+
+def test_link_lost_still_releases_and_actuates_when_the_audit_store_fails() -> None:
+    _run(_release_despite_audit_failure())
+
+
+async def _release_despite_audit_failure() -> None:
+    failing = {"on": False}
+
+    def hook(name: str) -> None:
+        del name
+        if failing["on"]:
+            raise RuntimeError("audit store unavailable")
+
+    harness = _harness(on_audit_hook=hook)
+    await _startup(harness)
+    task = asyncio.create_task(
+        harness.broker.request_approval(ApprovalIn.model_validate(AGENT_BODY))
+    )
+    await _wait_armed(harness, cast(AsyncClient, None))
+    before = len(harness.transport.writes)
+    failing["on"] = True
+    harness.clock.advance(3.001)
+    await harness.broker.pump()
+    await _wait_for(task.done)
+    assert task.result().verdict == Verdict.LINK_LOST
+    assert harness.supervisor.healthy is False
+    assert _safe_actuators_after(harness, before)

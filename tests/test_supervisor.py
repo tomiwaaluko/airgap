@@ -14,6 +14,7 @@ from airgap.protocol import (
     ArmCommand,
     ButtonEvent,
     Command,
+    DisarmCommand,
     LcdCommand,
     LedCommand,
     PingCommand,
@@ -24,7 +25,7 @@ from airgap.protocol import (
 )
 from airgap.supervisor import Supervisor, SupervisorRejection
 from airgap.transport import AckTimeout
-from airgap.vocab import LedState, TonePattern, Verdict
+from airgap.vocab import AuditEvent, LedState, TonePattern, Verdict
 
 
 class Clock:
@@ -162,7 +163,12 @@ def test_arm_req_must_be_eight_lowercase_hex() -> None:
     assert _frames(transport)[0]["req"] == "a91f3c2e"
 
 
-def test_global_rate_limit_drops_eleventh_non_relay_in_one_second() -> None:
+def _ids(transport: AutoAckTransport) -> list[int]:
+    return [int(cast(int, frame["id"])) for frame in _frames(transport)]
+
+
+def test_global_rate_limit_queues_eleventh_and_sends_it_when_window_frees() -> None:
+    """Rule 3 says queue on a global breach. Dropping the newest frame was wrong."""
     supervisor, transport, clock, _ = _supervisor()
 
     for index in range(10):
@@ -172,7 +178,26 @@ def test_global_rate_limit_drops_eleventh_non_relay_in_one_second() -> None:
 
     clock.advance(1.0)
     _run(supervisor.send(PingCommand(id=12)))
-    assert len(transport.writes) == 11
+    assert _ids(transport) == list(range(1, 13))
+
+
+def test_global_queue_overflow_drops_oldest_non_relay_never_a_relay() -> None:
+    supervisor, transport, clock, _ = _supervisor()
+
+    for index in range(10):
+        _run(supervisor.send(PingCommand(id=index + 1)))
+    for index in range(11, 22):
+        _run(supervisor.send(PingCommand(id=index)))
+    assert _ids(transport) == list(range(1, 11))
+
+    _run(supervisor.send(RelayCommand(id=99, closed=False)))
+    assert _ids(transport)[-1] == 99
+
+    clock.advance(1.0)
+    _run(supervisor.tick_cycle())
+    sent = _ids(transport)
+    assert 11 not in sent
+    assert sent[11:] == list(range(12, 22))
 
 
 def test_tone_rate_limit_drops_second_tone_inside_two_seconds() -> None:
@@ -319,3 +344,177 @@ def test_relay_ack_timeout_enters_safe_state() -> None:
         _run(supervisor.on_event(ButtonEvent(which="approve", req="bbbbbbbb", t=1)))
     assert supervisor.healthy is False
     assert resolved == [("cccccccc", Verdict.LINK_LOST)]
+
+
+class RecordingCallbacks:
+    def __init__(self) -> None:
+        self.order: list[str] = []
+        self.audits: list[tuple[str, str | None, object]] = []
+        self.released: list[tuple[str, str]] = []
+        self.fail_release_for: set[str] = set()
+        self.fail_audit = False
+
+    def on_audit(self, event: str, request_id: str | None, payload: object) -> None:
+        self.order.append(f"audit:{event}")
+        if self.fail_audit:
+            raise RuntimeError("audit store unavailable")
+        self.audits.append((event, request_id, payload))
+
+    def on_resolve_pending(self, request_id: str, verdict: str) -> None:
+        self.order.append(f"release:{request_id}")
+        if request_id in self.fail_release_for:
+            raise RuntimeError("release callback failed")
+        self.released.append((request_id, verdict))
+
+
+def _recorded(
+    callbacks: RecordingCallbacks,
+    transport: AutoAckTransport | None = None,
+) -> tuple[Supervisor, AutoAckTransport, Clock]:
+    clock = Clock()
+    transport = transport or AutoAckTransport()
+    supervisor = Supervisor(
+        transport,
+        clock=clock,
+        on_resolve_pending=callbacks.on_resolve_pending,
+        on_audit=callbacks.on_audit,
+    )
+    return supervisor, transport, clock
+
+
+def _safe_actuators_sent(transport: AutoAckTransport) -> bool:
+    frames = _frames(transport)
+    return (
+        any(f.get("cmd") == "relay" and f.get("closed") is False for f in frames)
+        and any(f.get("cmd") == "led" and f.get("state") == "red" for f in frames)
+        and any(f.get("cmd") == "flag" and f.get("up") is True for f in frames)
+    )
+
+
+def test_safe_state_audits_safe_state_before_releasing_any_caller() -> None:
+    callbacks = RecordingCallbacks()
+    supervisor, _, clock = _recorded(callbacks)
+    supervisor.track_pending("a91f3c2e")
+
+    clock.advance(3.001)
+    _run(supervisor.check_watchdog())
+
+    assert callbacks.order[0] == f"audit:{AuditEvent.SAFE_STATE}"
+    assert callbacks.order.index(f"audit:{AuditEvent.SAFE_STATE}") < (
+        callbacks.order.index("release:a91f3c2e")
+    )
+    event, request_id, payload = callbacks.audits[0]
+    assert event == AuditEvent.SAFE_STATE
+    assert request_id is None
+    assert payload == {"reason": "tick_starvation", "armed": None}
+    assert callbacks.released == [("a91f3c2e", Verdict.LINK_LOST)]
+
+
+def test_safe_state_still_actuates_and_releases_others_when_a_release_raises() -> None:
+    callbacks = RecordingCallbacks()
+    callbacks.fail_release_for = {"aaaaaaaa"}
+    supervisor, transport, clock = _recorded(callbacks)
+    supervisor.track_pending("aaaaaaaa")
+    supervisor.track_pending("bbbbbbbb")
+
+    clock.advance(3.001)
+    _run(supervisor.check_watchdog())
+
+    assert supervisor.healthy is False
+    assert _safe_actuators_sent(transport)
+    assert callbacks.released == [("bbbbbbbb", Verdict.LINK_LOST)]
+
+    supervisor.track_pending("cccccccc")
+    _run(supervisor.enter_safe_state("again"))
+    assert ("cccccccc", Verdict.LINK_LOST) in callbacks.released
+
+
+def test_safe_state_still_actuates_and_releases_when_the_audit_raises() -> None:
+    callbacks = RecordingCallbacks()
+    callbacks.fail_audit = True
+    supervisor, transport, clock = _recorded(callbacks)
+    supervisor.track_pending("a91f3c2e")
+
+    clock.advance(3.001)
+    _run(supervisor.check_watchdog())
+
+    assert callbacks.order.index(f"audit:{AuditEvent.SAFE_STATE}") < (
+        callbacks.order.index("release:a91f3c2e")
+    )
+    assert _safe_actuators_sent(transport)
+    assert callbacks.released == [("a91f3c2e", Verdict.LINK_LOST)]
+
+
+def test_arm_is_refused_in_the_safe_state() -> None:
+    supervisor, transport, clock, _ = _supervisor()
+    clock.advance(3.001)
+    _run(supervisor.check_watchdog())
+    before = len(transport.writes)
+
+    with pytest.raises(SupervisorRejection, match="safe state"):
+        supervisor.arm("a91f3c2e")
+    assert len(transport.writes) == before
+
+
+class FailingWriteTransport(AutoAckTransport):
+    """A serial write that raises the way pyserial does when the port vanishes."""
+
+    def __init__(self, fail_cmd: str) -> None:
+        super().__init__()
+        self.fail_cmd = fail_cmd
+
+    async def write(self, frame: bytes) -> Ack:
+        payload = json.loads(frame.decode("ascii"))
+        if payload.get("cmd") == self.fail_cmd:
+            self.writes.append(frame)
+            raise OSError("serial port vanished")
+        return await super().write(frame)
+
+
+def test_serial_write_error_enters_safe_state_and_releases_link_lost() -> None:
+    supervisor, transport, _, resolved = _supervisor(
+        transport=FailingWriteTransport("lcd")
+    )
+    supervisor.track_pending("a91f3c2e")
+
+    with pytest.raises(OSError):
+        _run(supervisor.send(LcdCommand(id=1, l1="a", l2="b")))
+
+    assert supervisor.healthy is False
+    assert resolved == [("a91f3c2e", Verdict.LINK_LOST)]
+    assert _safe_actuators_sent(transport)
+
+
+def test_stale_queued_arm_and_disarm_never_touch_a_newer_arm() -> None:
+    clock = Clock()
+    transport = AutoAckTransport()
+    resolved_via: list[tuple[str, str, str]] = []
+    supervisor = Supervisor(
+        transport,
+        clock=clock,
+        on_resolve=lambda r, v, d: resolved_via.append((r, v, d)),
+    )
+    _run(
+        supervisor.on_event(
+            TickEvent(dial=5, relay=False, armed=False, lease_ms=0, btns=0, t=10)
+        )
+    )
+    supervisor.arm("aaaaaaaa")
+    for index in range(10):
+        _run(supervisor.send(PingCommand(id=index + 1)))
+    _run(supervisor.send(ArmCommand(id=19, req="aaaaaaaa")))
+    _run(supervisor.send(DisarmCommand(id=20)))
+    supervisor.disarm()
+    supervisor.arm("bbbbbbbb")
+    _run(supervisor.send(ArmCommand(id=21, req="bbbbbbbb")))
+    assert _ids(transport) == list(range(1, 11))
+
+    clock.advance(1.0)
+    _run(
+        supervisor.on_event(
+            TickEvent(dial=5, relay=False, armed=False, lease_ms=0, btns=0, t=20)
+        )
+    )
+    assert _ids(transport)[10:] == [20, 21]
+    _run(supervisor.on_event(ButtonEvent(which="approve", req="bbbbbbbb", t=30)))
+    assert resolved_via == [("bbbbbbbb", Verdict.APPROVED, "human")]

@@ -48,6 +48,7 @@ _COMMAND_TYPES = (
 _TICK_TIMEOUT_S = 3.0
 _GLOBAL_RATE = 10
 _GLOBAL_WINDOW_S = 1.0
+_GLOBAL_QUEUE_MAX = _GLOBAL_RATE
 _TONE_WINDOW_S = 2.0
 _LCD_RATE = 2
 _LCD_WINDOW_S = 1.0
@@ -105,10 +106,13 @@ class Supervisor:
         self._cycle_incomplete = False
         self._dead_until: float | None = None
         self._buttons_released = True
+        self._holding = False
+        self._arm_generation = 0
         self._healthy = True
         self._in_safe_state = False
         self._entering_safe = False
         self._internal_ids = IdAllocator(start=60000)
+        self._global_queue: deque[tuple[Command, int]] = deque()
         self._sent_global: deque[float] = deque()
         self._sent_tone: deque[float] = deque()
         self._sent_lcd: deque[float] = deque()
@@ -125,7 +129,14 @@ class Supervisor:
         relay_gated: bool = False,
         dwell_s: int = _DEFAULT_DWELL_S,
     ) -> None:
-        """ARMED is Supervisor state so Rule 4 still holds after resolve (C1)."""
+        """ARMED is Supervisor state so Rule 4 still holds after resolve (C1).
+
+        The safe state is checked first: arming after it would audit a request
+        as armed while nothing can reach the device, and it would sit there
+        until it expired instead of being refused as `link_lost` now.
+        """
+        if not self._healthy:
+            raise SupervisorRejection("safe state: link lost")
         if self._armed is not None:
             raise SupervisorRejection("already armed")
         if self._dead_until is not None and self._clock() < self._dead_until:
@@ -133,8 +144,10 @@ class Supervisor:
         if not self._buttons_released:
             raise SupervisorRejection("buttons not released")
         self._armed = request_id
+        self._arm_generation += 1
         self._relay_gated = relay_gated
         self._dwell_s = dwell_s
+        self._holding = False
         self._arm_acked = False
         self._arm_ack_seq = 0
         self._arm_acked_device_t = None
@@ -177,14 +190,23 @@ class Supervisor:
         prepared = self._prepare(cmd)
         await self._dispatch(prepared, force=False)
 
-    async def feed_line(self, line: bytes) -> None:
+    async def ingest_line(self, line: bytes) -> Event | Ack | None:
+        """Every line off the wire passes here so any valid one resets the count.
+
+        Rule 5 counts *consecutive* unparseable lines. A caller that decoded
+        valid lines itself would leave the counter climbing across good ticks.
+        """
         decoded = decode(line)
         if decoded is None:
             self._unparseable += 1
             if self._unparseable >= 3:
                 await self.enter_safe_state("unparseable")
-            return
+            return None
         self._unparseable = 0
+        return decoded
+
+    async def feed_line(self, line: bytes) -> None:
+        decoded = await self.ingest_line(line)
         if isinstance(decoded, (ButtonEvent, BootEvent, LeaseExpiredEvent, TickEvent)):
             await self.on_event(decoded)
 
@@ -210,7 +232,8 @@ class Supervisor:
         await self.tick_cycle()
 
     async def tick_cycle(self) -> None:
-        """Drive renewals and dwell from the injected clock; never sleep."""
+        """Drive queued frames, renewals and dwell from the injected clock."""
+        await self._drain_global_queue()
         if self._in_safe_state or not self._renewing:
             return
         now = self._clock()
@@ -224,22 +247,56 @@ class Supervisor:
             await self._renew()
 
     async def enter_safe_state(self, reason: str) -> None:
-        del reason
+        """Audit, release, then actuate, and let no callback failure stop it.
+
+        A raising audit or resolve callback must not leave the relay
+        uncommanded or the entry guard set, or every later trigger would be
+        silently ignored. Failures are logged rather than re-raised because the
+        callers are themselves fail-safe paths that must finish.
+        """
         if self._entering_safe:
             return
         already = self._in_safe_state
         self._entering_safe = True
         self._in_safe_state = True
         self._healthy = False
-        self._stop_renewing()
-        pending = list(self._pending)
-        self._pending.clear()
-        if self._on_resolve_pending is not None:
-            for request_id in pending:
-                self._on_resolve_pending(request_id, Verdict.LINK_LOST)
-        if not already:
-            await self._best_effort_safe_actuators()
-        self._entering_safe = False
+        try:
+            armed = self._armed
+            self._stop_renewing()
+            self._global_queue.clear()
+            pending = list(self._pending)
+            self._pending.clear()
+            try:
+                if not already or pending:
+                    self._guarded(
+                        "safe_state audit",
+                        self._audit,
+                        AuditEvent.SAFE_STATE,
+                        None,
+                        {"reason": reason, "armed": armed},
+                    )
+                if self._on_resolve_pending is not None:
+                    for request_id in pending:
+                        self._guarded(
+                            "link_lost release",
+                            self._on_resolve_pending,
+                            request_id,
+                            Verdict.LINK_LOST,
+                        )
+            finally:
+                try:
+                    if not already:
+                        await self._best_effort_safe_actuators()
+                finally:
+                    self._clear_arm_state()
+        finally:
+            self._entering_safe = False
+
+    def _guarded(self, what: str, callback: Callable[..., None], *args: object) -> None:
+        try:
+            callback(*args)
+        except Exception:
+            _log.exception("safe state: %s failed; continuing", what)
 
     def _prepare(self, cmd: Command) -> Command:
         if isinstance(cmd, LedCommand):
@@ -268,21 +325,52 @@ class Supervisor:
         if self._in_safe_state and not force:
             if not (isinstance(cmd, RelayCommand) and cmd.closed is False):
                 raise SupervisorRejection("device is in the safe state")
-        if not force:
-            if self._drop_tone(cmd) or self._drop_lcd(cmd) or self._drop_global(cmd):
-                return None
-            if self._reject_relay(cmd):
-                raise SupervisorRejection("relay rate limit")
-            if isinstance(cmd, RelayCommand) and cmd.closed is True:
-                failed = self._interlock_failure()
-                if failed is not None:
-                    _log.warning(
-                        "interlock rejected relay close: condition %s failed",
-                        failed,
-                    )
-                    raise SupervisorRejection(f"interlock condition {failed} failed")
-                self._ensure_human_resolved()
-        return await self._write(cmd)
+        if force:
+            return await self._write(cmd, self._arm_generation)
+        if self._drop_tone(cmd) or self._drop_lcd(cmd):
+            return None
+        if not isinstance(cmd, RelayCommand):
+            return await self._send_rate_limited(cmd)
+        if self._reject_relay(cmd):
+            raise SupervisorRejection("relay rate limit")
+        if cmd.closed is True:
+            failed = self._interlock_failure()
+            if failed is not None:
+                _log.warning(
+                    "interlock rejected relay close: condition %s failed",
+                    failed,
+                )
+                raise SupervisorRejection(f"interlock condition {failed} failed")
+            self._ensure_human_resolved()
+        return await self._write(cmd, self._arm_generation)
+
+    async def _send_rate_limited(self, cmd: Command) -> Ack | None:
+        """Rule 3: over the global rate, queue; on overflow drop the oldest.
+
+        Relay commands never reach this queue, so it never drops one and a
+        relay frame is never delayed behind queued display traffic. Frames
+        already waiting go first so the device sees commands in order.
+        """
+        await self._drain_global_queue()
+        if not self._global_queue and self._global_has_room():
+            return await self._write(cmd, self._arm_generation)
+        self._global_queue.append((cmd, self._arm_generation))
+        while len(self._global_queue) > _GLOBAL_QUEUE_MAX:
+            dropped, _ = self._global_queue.popleft()
+            _log.warning("global rate limit: dropped oldest queued %s", dropped.cmd)
+        return None
+
+    async def _drain_global_queue(self) -> None:
+        if self._in_safe_state:
+            self._global_queue.clear()
+            return
+        while self._global_queue and self._global_has_room():
+            cmd, generation = self._global_queue.popleft()
+            if isinstance(cmd, ArmCommand) and generation != self._arm_generation:
+                continue
+            if self._drop_tone(cmd) or self._drop_lcd(cmd):
+                continue
+            await self._write(cmd, generation)
 
     def _drop_tone(self, cmd: Command) -> bool:
         if not isinstance(cmd, ToneCommand):
@@ -296,11 +384,9 @@ class Supervisor:
         self._prune(self._sent_lcd, _LCD_WINDOW_S)
         return len(self._sent_lcd) >= _LCD_RATE
 
-    def _drop_global(self, cmd: Command) -> bool:
-        if isinstance(cmd, RelayCommand):
-            return False
+    def _global_has_room(self) -> bool:
         self._prune(self._sent_global, _GLOBAL_WINDOW_S)
-        return len(self._sent_global) >= _GLOBAL_RATE
+        return len(self._sent_global) < _GLOBAL_RATE
 
     def _reject_relay(self, cmd: Command) -> bool:
         if not isinstance(cmd, RelayCommand) or cmd.closed is False:
@@ -308,12 +394,16 @@ class Supervisor:
         self._prune(self._sent_relay, _RELAY_WINDOW_S)
         return len(self._sent_relay) >= 1
 
-    async def _write(self, cmd: Command) -> Ack:
+    async def _write(self, cmd: Command, generation: int) -> Ack:
         try:
             ack = await self._transport.write(encode(cmd))
         except AckTimeout:
             if isinstance(cmd, RelayCommand) and not self._entering_safe:
                 await self.enter_safe_state("ack_timeout")
+            raise
+        except OSError:
+            if not self._entering_safe:
+                await self.enter_safe_state("serial_error")
             raise
         now = self._clock()
         self._sent_global.append(now)
@@ -323,18 +413,22 @@ class Supervisor:
             self._sent_lcd.append(now)
         elif isinstance(cmd, RelayCommand) and cmd.closed is True:
             self._sent_relay.append(now)
-        await self._after_successful_write(cmd, ack)
+        await self._after_write(cmd, ack, generation)
         return ack
 
-    async def _after_successful_write(self, cmd: Command, ack: Ack) -> None:
+    async def _after_write(self, cmd: Command, ack: Ack, generation: int) -> None:
         if isinstance(cmd, ArmCommand) and ack.ok and cmd.req == self._armed:
             self._seq += 1
             self._arm_ack_seq = self._seq
             self._arm_acked = True
             self._arm_acked_device_t = self._last_tick_device_t
             return
-        if isinstance(cmd, RelayCommand) and cmd.closed is True and ack.ok:
+        if isinstance(cmd, RelayCommand) and cmd.closed is True:
+            if not ack.ok:
+                await self._close_failed(f"close ack {ack.err or 'not ok'}")
+                return
             self._approve_consumed = True
+            self._holding = self._armed is not None
             if self._relay_gated:
                 self._start_cycle()
             self._audit(AuditEvent.RELAY_CLOSED, self._armed, {})
@@ -344,7 +438,7 @@ class Supervisor:
             return
         if isinstance(cmd, RelayRenewCommand):
             return
-        if isinstance(cmd, DisarmCommand):
+        if isinstance(cmd, DisarmCommand) and generation == self._arm_generation:
             self._stop_renewing()
             self._clear_arm_state()
 
@@ -357,8 +451,8 @@ class Supervisor:
         for command in commands:
             try:
                 await self._dispatch(command, force=True)
-            except AckTimeout:
-                continue
+            except Exception:
+                _log.exception("safe state: %s actuator failed", command.cmd)
 
     def _prune(self, times: deque[float], window: float) -> None:
         now = self._clock()
@@ -407,12 +501,41 @@ class Supervisor:
         await self._send_disarm()
 
     async def _rule_4a(self) -> None:
-        if self._relay_gated:
-            await self.send(RelayCommand(id=self._internal_ids.next(), closed=True))
-            return
         self._ensure_human_resolved()
+        if self._relay_gated:
+            close = RelayCommand(id=self._internal_ids.next(), closed=True)
+            try:
+                await self._dispatch(close, force=False)
+            except SupervisorRejection as exc:
+                await self._close_failed(str(exc))
+            return
         self._approve_consumed = True
         await self._finish_without_relay()
+
+    async def _close_failed(self, reason: str) -> None:
+        """Rule 4a resolved before the close, so a failed close must be loud.
+
+        The verdict already says approved and stays that way; the record has to
+        show the contact never held. `relay_opened` carries the fault because
+        spec/05 has no close-failure event, and it is written before the open.
+        """
+        request_id = self._armed
+        self._approve_consumed = True
+        self._holding = False
+        self._stop_renewing()
+        _log.error("relay close failed for %s: %s", request_id, reason)
+        self._audit(
+            AuditEvent.RELAY_OPENED,
+            request_id,
+            {"fault": "close_failed", "reason": reason},
+        )
+        try:
+            await self._dispatch(
+                RelayCommand(id=self._internal_ids.next(), closed=False),
+                force=False,
+            )
+        finally:
+            await self._send_disarm()
 
     def _interlock_failure(self) -> int | None:
         if self._armed is None:
@@ -481,7 +604,8 @@ class Supervisor:
         await self.send(RelayCommand(id=self._internal_ids.next(), closed=False))
 
     async def _after_relay_open(self) -> None:
-        was_holding = self._armed is not None and self._human_resolved
+        was_holding = self._armed is not None and self._holding
+        self._holding = False
         self._stop_renewing()
         if was_holding:
             self._audit(AuditEvent.RELAY_OPENED, self._armed, {})
@@ -509,16 +633,19 @@ class Supervisor:
         await self.send(RelayCommand(id=self._internal_ids.next(), closed=False))
 
     async def _send_disarm(self) -> None:
-        if self._armed is not None and not self._in_safe_state:
-            try:
-                await self._dispatch(
-                    DisarmCommand(id=self._internal_ids.next()),
-                    force=False,
-                )
-            except SupervisorRejection:
-                pass
-        self._begin_dead_time()
-        self.disarm()
+        """Clear ARMED even if the disarm frame fails; stuck ARMED blocks the queue."""
+        try:
+            if self._armed is not None and not self._in_safe_state:
+                try:
+                    await self._dispatch(
+                        DisarmCommand(id=self._internal_ids.next()),
+                        force=False,
+                    )
+                except SupervisorRejection:
+                    pass
+        finally:
+            self._begin_dead_time()
+            self.disarm()
 
     def _begin_dead_time(self) -> None:
         self._dead_until = self._clock() + _ARM_DEAD_TIME_S
@@ -526,6 +653,7 @@ class Supervisor:
 
     def _clear_arm_state(self) -> None:
         self._armed = None
+        self._holding = False
         self._arm_acked = False
         self._arm_ack_seq = 0
         self._arm_acked_device_t = None

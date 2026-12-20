@@ -17,6 +17,7 @@ from airgap.protocol import (
     TickEvent,
 )
 from airgap.supervisor import Supervisor, SupervisorRejection
+from airgap.transport import AckTimeout
 from airgap.vocab import AckErrorCode, AuditEvent, DecidedBy, Verdict
 
 RID = "a91f3c2e"
@@ -570,3 +571,89 @@ def test_dead_time_and_buttons_released_required_before_next_arm() -> None:
     _run(supervisor.send(ArmCommand(id=2, req=OTHER)))
     _run(supervisor.on_event(_approve(req=OTHER, t=int(clock.t * 1000) + 1)))
     assert _closes(transport)
+
+
+class CloseRefusingTransport(RelayAwareTransport):
+    """The device answers the close with `busy` and leaves the contact open."""
+
+    async def write(self, frame: bytes) -> Ack:
+        payload = json.loads(frame.decode("ascii"))
+        if payload.get("cmd") == "relay" and payload.get("closed") is True:
+            self.writes.append(frame)
+            return Ack(int(payload["id"]), False, AckErrorCode.BUSY)
+        return await super().write(frame)
+
+
+def test_refused_close_is_loud_opens_disarms_and_never_cycles() -> None:
+    """Rule 4a resolves first, so a refused close must not leave ARMED behind."""
+    transport = CloseRefusingTransport()
+    supervisor, _, clock, resolves, audits, _, order = _make(transport=transport)
+    _arm_acked(supervisor, dwell_s=60)
+    _run(supervisor.on_event(_approve(t=200)))
+
+    assert resolves == [(RID, Verdict.APPROVED, DecidedBy.HUMAN)]
+    assert transport.contact_closed is False
+    names = [event for event, _, _ in audits]
+    assert AuditEvent.RELAY_CLOSED not in names
+    fault = [
+        (request_id, payload)
+        for event, request_id, payload in audits
+        if event == AuditEvent.RELAY_OPENED
+    ]
+    assert fault == [(RID, {"fault": "close_failed", "reason": "close ack busy"})]
+    close_at = order.index("write:relay:True")
+    fault_at = order.index(f"audit:{AuditEvent.RELAY_OPENED}")
+    open_at = order.index("write:relay:False")
+    disarm_at = order.index("write:disarm:")
+    assert close_at < fault_at < open_at < disarm_at
+
+    renews = _cmds(transport).count("relay_renew")
+    _advance(supervisor, clock, 3.0)
+    _advance(supervisor, clock, 3.0)
+    assert _cmds(transport).count("relay_renew") == renews == 0
+
+    _run(supervisor.on_event(_approve(t=200)))
+    assert len(_closes(transport)) == 1
+    _arm_acked(supervisor, request_id=OTHER, cmd_id=9, device_t=int(clock.t * 1000) + 1)
+    assert supervisor.healthy is True
+
+
+def test_close_ack_timeout_audits_safe_state_naming_the_armed_request() -> None:
+    supervisor, transport, _, resolves, audits, _, order = _make()
+    _arm_acked(supervisor)
+    transport.timeout_on_relay = True
+
+    with pytest.raises(AckTimeout):
+        _run(supervisor.on_event(_approve(t=200)))
+
+    assert resolves == [(RID, Verdict.APPROVED, DecidedBy.HUMAN)]
+    safe = [payload for event, _, payload in audits if event == AuditEvent.SAFE_STATE]
+    assert safe == [{"reason": "ack_timeout", "armed": RID}]
+    assert order.index(f"audit:{AuditEvent.RESOLVED}") < order.index(
+        f"audit:{AuditEvent.SAFE_STATE}"
+    )
+    with pytest.raises(SupervisorRejection, match="condition 1|safe state"):
+        _run(supervisor.send(RelayCommand(id=50, closed=True)))
+
+
+def test_safe_state_mid_dwell_opens_audits_relay_opened_and_disarms() -> None:
+    transport = RelayAwareTransport()
+    supervisor, _, clock, resolves, audits, _, order = _make(transport=transport)
+    _arm_acked(supervisor, dwell_s=60)
+    _run(supervisor.on_event(_approve(t=200)))
+    assert transport.contact_closed is True
+
+    clock.advance(3.001)
+    _run(supervisor.check_watchdog())
+
+    assert transport.contact_closed is False
+    assert resolves == [(RID, Verdict.APPROVED, DecidedBy.HUMAN)]
+    safe_at = order.index(f"audit:{AuditEvent.SAFE_STATE}")
+    opened_at = order.index(f"audit:{AuditEvent.RELAY_OPENED}")
+    assert safe_at < opened_at
+    safe = next(p for e, _, p in audits if e == AuditEvent.SAFE_STATE)
+    assert safe == {"reason": "tick_starvation", "armed": RID}
+    with pytest.raises(SupervisorRejection):
+        _run(supervisor.send(RelayCommand(id=60, closed=True)))
+    with pytest.raises(SupervisorRejection, match="safe state"):
+        supervisor.arm(OTHER)
