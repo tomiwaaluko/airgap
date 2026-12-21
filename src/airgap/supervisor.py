@@ -134,7 +134,8 @@ class Supervisor:
         self._pings: list[_AckedWrite] = []
         self._last_ping_at: float | None = None
         self._writes_in_flight = 0
-        self._frames_written = 0
+        self._owed: dict[int, int] = {}
+        self._acks_settled = transport.acks_arrived()
         self._late_ids: set[int] = set()
         self._approve: ButtonEvent | None = None
         self._approve_seq = 0
@@ -299,6 +300,7 @@ class Supervisor:
         except OSError:
             await self.enter_safe_state("serial_error")
             return
+        self._settle_acks()
         if self._clock() - self._last_tick >= _TICK_TIMEOUT_S:
             await self.enter_safe_state("tick_starvation")
             return
@@ -528,8 +530,9 @@ class Supervisor:
             self._note_arm_sent()
         frame = encode(cmd)
         written_at = self._clock()
-        nothing_owed = isinstance(cmd, PingCommand) and self._nothing_owed()
-        self._frames_written += 1
+        self._settle_acks()
+        nothing_owed = isinstance(cmd, PingCommand) and not self._owed
+        self._owed[cmd.id] = self._owed.get(cmd.id, 0) + 1
         self._writes_in_flight += 1
         try:
             ack = await self._transport.write(frame)
@@ -555,17 +558,36 @@ class Supervisor:
         await self._after_write(cmd, ack, generation, written_at, nothing_owed)
         return ack
 
-    def _nothing_owed(self) -> bool:
-        """Every frame written so far has had an ack come back, under some id.
+    def _settle_acks(self) -> None:
+        """Strike off one owed frame for each ack come back under its id.
 
-        The device acks each frame exactly once, so this is a count, and a
-        rewritten id changes which frame an ack seems to answer, not how many
-        have come back. When none is owed, any ack that arrives afterwards
-        answers a frame written afterwards. A late ack is owed until it lands,
-        and one that never lands stays owed: the host cannot tell it from one
-        still on its way.
+        This runs before every frame is written, so an ack only ever strikes
+        off a frame written before it was read, and each strikes off at most
+        one. The device acks each frame once, after it is written. So when
+        nothing is owed, every earlier frame's own ack has already been read,
+        whatever ids the lines carried, and none is left to come back under a
+        ping's id (D1). A count of acks against frames could not show that:
+        an ack line answering none of our frames, read before the Supervisor
+        existed or arriving mid-session, stood in for one still owed (R2).
+        Such a line strikes off nothing here, and acks read before the
+        Supervisor existed are never even looked at. An ack that comes back
+        under another frame's id, or never, leaves its frame owed: while the
+        frame's own ack may still be on its way, the host cannot tell that
+        line from an extra one. An id evicted from the transport's list is
+        missing, which also only leaves a frame owed. An extra line under the
+        very id of a frame still owed does strike it off: nothing in the line
+        tells it from that frame's own ack.
         """
-        return self._transport.acks_arrived() == self._frames_written
+        arrived = self._transport.acks_arrived()
+        if arrived <= self._acks_settled:
+            return
+        for command_id in self._transport.ack_ids_after(self._acks_settled):
+            owed = self._owed.get(command_id, 0)
+            if owed > 1:
+                self._owed[command_id] = owed - 1
+            elif owed == 1:
+                del self._owed[command_id]
+        self._acks_settled = arrived
 
     def _note_arm_sent(self) -> None:
         """Keep the first write of `arm` R, acked or not, for condition 5.
@@ -591,11 +613,12 @@ class Supervisor:
         so it never vouches. Acks are matched on id alone (spec/01), so an ack
         still owed when the ping was written, sent before the ping, may come
         back under the ping's id, rewritten in transit, and be taken for the
-        ping's own (D1). So a ping vouches only if no ack was owed when it was
-        written. That holds across arms: a late ack from before the arm can
-        pass for the arm's, leaving the arm's own owed. And once any command's
-        ack under an id was late, that id never vouches either. Pings 30 s old
-        can never vouch again and go.
+        ping's own (D1). So a ping vouches only if, when it was written, every
+        earlier frame's ack had come back under that frame's own id. That
+        holds across arms: a late ack from before the arm can pass for the
+        arm's, leaving the arm's own owed. And once any command's ack under an
+        id was late, that id never vouches either. Pings 30 s old can never
+        vouch again and go.
         """
         if (
             not ack.ok

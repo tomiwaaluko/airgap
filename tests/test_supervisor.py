@@ -50,7 +50,7 @@ class AutoAckTransport:
         self.timeout_on_relay = False
         self.ticks_arrived = 0
         self.newest_t: int | None = None
-        self.acks = 0
+        self.acked: list[int] = []
 
     @property
     def connected(self) -> bool:
@@ -61,7 +61,7 @@ class AutoAckTransport:
         self.writes.append(frame)
         if self.timeout_on_relay and payload.get("cmd") == "relay":
             raise AckTimeout(f"command {payload['id']} was not acknowledged")
-        self.acks += 1
+        self.acked.append(int(payload["id"]))
         return Ack(int(payload["id"]), True)
 
     async def read_lines(self) -> AsyncIterator[bytes]:
@@ -84,7 +84,10 @@ class AutoAckTransport:
         Undercounting only leaves an ack looking owed, which keeps pings from
         vouching and never lets one vouch.
         """
-        return self.acks
+        return len(self.acked)
+
+    def ack_ids_after(self, arrived: int) -> list[int]:
+        return self.acked[arrived:]
 
     def close(self) -> None:
         self._closed = True

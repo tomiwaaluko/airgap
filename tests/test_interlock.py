@@ -777,7 +777,7 @@ class _WireRig:
     The watchdog runs only when a test gives it a turn.
     """
 
-    def __init__(self, *, device_t: int = 100) -> None:
+    def __init__(self, *, device_t: int = 100, stray_ack: bytes | None = None) -> None:
         self.port = WirePort()
         self.clock = Clock()
         self.device_t = device_t
@@ -785,6 +785,9 @@ class _WireRig:
         self.released: list[tuple[str, str]] = []
         self.audits: list[tuple[str, str | None, object]] = []
         transport = wired(self.port)
+        if stray_ack is not None:
+            self.port.send(stray_ack)
+            transport.poll_ticks()
         self.supervisor = Supervisor(
             transport,
             clock=self.clock,
@@ -1378,8 +1381,8 @@ class _PacedRig(_WireRig):
     press is seen as late as it can be.
     """
 
-    def __init__(self, *, look_every_ms: int) -> None:
-        super().__init__()
+    def __init__(self, *, look_every_ms: int, stray_ack: bytes | None = None) -> None:
+        super().__init__(stray_ack=stray_ack)
         self.now_ms = 0
         self._look_every_ms = look_every_ms
 
@@ -1692,8 +1695,9 @@ class _FifoLink:
     SerialTransport, acks are matched on id alone: a write takes the first
     ack line under its id that lands inside the 100 ms deadline, whichever
     frame the device sent it for, and otherwise raises, while its own ack
-    still arrives in its turn. Arrived lines wait, in order, until the host
-    reads them.
+    still arrives in its turn. Every ack that arrives is reported by id, in
+    arrival order, matched or not. Arrived lines wait, in order, until the
+    host reads them.
     """
 
     def __init__(self, clock: Clock) -> None:
@@ -1705,7 +1709,7 @@ class _FifoLink:
         self.sent: list[bytes] = []
         self.late_acks = 0
         self.answered: list[int] = []
-        self._acks_arrived = 0
+        self._ack_ids: list[int] = []
         self._scheduled: list[tuple[int, bytes]] = []
         self._in_flight: deque[tuple[int, bytes]] = deque()
         self._last_arrival_ms = 0
@@ -1761,7 +1765,10 @@ class _FifoLink:
         return self._places.get(command_id)
 
     def acks_arrived(self) -> int:
-        return self._acks_arrived
+        return len(self._ack_ids)
+
+    def ack_ids_after(self, arrived: int) -> list[int]:
+        return self._ack_ids[arrived:]
 
     def close(self) -> None:
         return None
@@ -1819,7 +1826,7 @@ class _FifoLink:
             decoded = decode(line)
             if isinstance(decoded, Ack):
                 self._places[decoded.id] = self._lines_arrived
-                self._acks_arrived += 1
+                self._ack_ids.append(decoded.id)
                 continue
             self._lines_arrived += 1
             if isinstance(decoded, TickEvent):
@@ -1838,9 +1845,14 @@ class _FifoRig:
     `serve_link` does; without it, lines wait on the host in order.
     """
 
-    def __init__(self, *, look_every_ms: int = 50) -> None:
+    def __init__(
+        self, *, look_every_ms: int = 50, stray_ack: bytes | None = None
+    ) -> None:
         self.clock = Clock()
         self.link = _FifoLink(self.clock)
+        if stray_ack is not None:
+            self.link.send(stray_ack)
+            self.link.poll_ticks()
         self.resolves: list[tuple[str, str, str]] = []
         self.released: list[tuple[str, str]] = []
         self.audits: list[tuple[str, str | None, object]] = []
@@ -2373,5 +2385,131 @@ def test_an_ack_late_from_before_the_arm_cannot_vouch_through_the_arm(
         _refused(rig)
         assert rig.supervisor.healthy is True
         assert rig.released == []
+
+    _run(scenario())
+
+
+_LEFTOVER_ACK = _ack_line(60_000)
+"""An ack from an earlier host process, under the first id the Supervisor uses."""
+
+
+@pytest.mark.parametrize("rewrite", [True, False])
+@pytest.mark.parametrize("extra", ["before_supervisor", "nothing_owed", "ack_owed"])
+@pytest.mark.parametrize("relay_gated", [True, False])
+def test_an_extra_ack_line_cannot_let_a_rewritten_late_ping_ack_vouch(
+    relay_gated: bool, extra: str, rewrite: bool
+) -> None:
+    """R2: one ack line answers none of this Supervisor's frames.
+
+    It is taken off the port before the Supervisor exists, as the broker's
+    boot wait does; or it arrives on the prompt link while nothing is owed;
+    or it arrives in the lag while a ping's ack is still on its way. Then the
+    D1 timeline: every line lags 550 ms, and the last ping's ack before the
+    press is rewritten to the next ping's id. Counting acks against frames
+    let the extra line stand in for the late ack still owed, so the next ping
+    vouched, and a press judged 30.1 s after the device sent it looked 29.6 s
+    old: approved/human and, relay-gated, a close. No line has come back
+    under the late ping's own id, so its ack stays owed and nothing vouches.
+    """
+
+    async def scenario() -> None:
+        stray = _LEFTOVER_ACK if extra == "before_supervisor" else None
+        rig = _FifoRig(stray_ack=stray)
+        await rig.start(relay_gated=relay_gated)
+        if extra == "nothing_owed":
+            await rig.run_to(5_000, drain=True)
+            rig.link.send(_ack_line(1))
+        await rig.run_to(_PRESS_AT_MS - 31_000, drain=True)
+        rig.link.latency_ms = 550
+        if extra == "ack_owed":
+            await rig.run_to(_PRESS_AT_MS - 10_000, drain=True)
+            rig.link.send(_ack_line(1))
+        await rig.run_to(_PRESS_AT_MS, drain=True)
+        press = rig.press_now()
+        last = _ping_id(rig.pings()[-1])
+        if rewrite:
+            rig.link.rewrite_in_flight_ack(last, last + 1)
+        await rig.run_to(_PRESS_AT_MS + 30_100, drain=False)
+
+        await rig.drain_through(press)
+
+        assert (last + 1 in rig.link.answered) is rewrite
+        _refused(rig)
+        assert rig.supervisor.healthy is True
+        assert rig.released == []
+
+    _run(scenario())
+
+
+@pytest.mark.parametrize("relay_gated", [True, False])
+@pytest.mark.parametrize("judged_after_ms", [0, 25_000, 28_000])
+@pytest.mark.parametrize("stray_ack", [None, _LEFTOVER_ACK], ids=["fresh", "leftover"])
+def test_an_ack_left_on_the_port_before_the_supervisor_leaves_pings_vouching(
+    stray_ack: bytes | None, judged_after_ms: int, relay_gated: bool
+) -> None:
+    """The broker's boot wait reads the port before the Supervisor exists.
+
+    An ack taken off then answers none of the Supervisor's frames, and its id
+    is the one the Supervisor's first ping takes. Counted against its frames,
+    it made every ping on a healthy local link look as if an ack were owed,
+    so none vouched, and a press 40 s after the arm was refused whether
+    judged at once, 25 s or 28 s after the device sent it. A fresh link with
+    no such ack approves all three as well.
+    """
+
+    async def scenario() -> None:
+        rig = _PacedRig(look_every_ms=50, stray_ack=stray_ack)
+        await rig.start()
+        await rig.arm(relay_gated=relay_gated)
+        await rig.run_to(_PRESS_AT_MS, drain=True)
+        press = rig.press_now()
+        await rig.run_to(_PRESS_AT_MS + judged_after_ms, drain=False)
+
+        await rig.drain_through(press)
+
+        assert rig.resolves == [(RID, Verdict.APPROVED, DecidedBy.HUMAN)]
+        assert len(rig.closes()) == (1 if relay_gated else 0)
+
+    _run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("pressed_at_ms", "judged_after_ms", "honoured"),
+    [(10_050, 0, True), (_PRESS_AT_MS, 28_000, False)],
+)
+def test_an_ack_back_under_an_id_nothing_awaits_leaves_its_frame_owed(
+    pressed_at_ms: int, judged_after_ms: int, honoured: bool
+) -> None:
+    """One late ping ack comes back rewritten to an id no frame is owed under.
+
+    That line cannot be told from an extra ack arriving while the ping's own
+    is still on its way, so the ping's ack stays owed, as a lost one does,
+    and no later ping vouches. That is no fault: nothing enters the safe
+    state. The arm vouches for a press 10 s after it; a watched press 28 s
+    old, 40 s after the arm, has nothing to show it under 30 s.
+    """
+
+    async def scenario() -> None:
+        rig = _FifoRig()
+        await rig.start(relay_gated=True)
+        await rig.run_to(1_000, drain=True)
+        rig.link.latency_ms = 550
+        await rig.run_to(1_050, drain=True)
+        rig.link.rewrite_in_flight_ack(_ping_id(rig.pings()[-1]), 7)
+        rig.link.latency_ms = 0
+        await rig.run_to(pressed_at_ms, drain=True)
+        press = rig.press_now()
+        await rig.run_to(pressed_at_ms + judged_after_ms, drain=False)
+
+        await rig.drain_through(press)
+
+        assert rig.link.late_acks == 1
+        if honoured:
+            assert rig.resolves == [(RID, Verdict.APPROVED, DecidedBy.HUMAN)]
+            assert len(rig.closes()) == 1
+        else:
+            _refused(rig)
+        assert rig.supervisor.healthy is True
+        assert rig.recorded(AuditEvent.SAFE_STATE) == []
 
     _run(scenario())

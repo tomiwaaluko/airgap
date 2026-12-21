@@ -38,6 +38,8 @@ class Transport(Protocol):
 
     def acks_arrived(self) -> int: ...
 
+    def ack_ids_after(self, arrived: int) -> list[int]: ...
+
     def close(self) -> None: ...
 
 
@@ -50,7 +52,8 @@ class _AckPlaces:
     after an ack without trusting either clock. Only recent acks are kept: a
     caller asks right after its own write returns, so an old one is never
     wanted, and one evicted reads as unknown, which proves nothing. Every ack
-    is counted, though, whatever its id and whether or not a write took it.
+    is counted, though, whatever its id and whether or not a write took it,
+    so the ids of the recent ones can be listed by how many came before.
     """
 
     def __init__(self) -> None:
@@ -70,6 +73,12 @@ class _AckPlaces:
             if acked == command_id:
                 return lines
         return None
+
+    def ids_after(self, arrived: int) -> list[int]:
+        newer = self.acks - arrived
+        if newer <= 0:
+            return []
+        return [command_id for command_id, _ in list(self._acks)[-newer:]]
 
 
 class _SerialPort(Protocol):
@@ -208,6 +217,16 @@ class SerialTransport:
         """
         return self._ack_places.acks
 
+    def ack_ids_after(self, arrived: int) -> list[int]:
+        """Ids of the acks taken off the port after the first `arrived`, in order.
+
+        Acks are matched on id alone, so a count cannot say which frames have
+        been answered; a caller that must know reads the ids here. Only
+        recent ones are kept, and one evicted is simply missing, which can
+        only leave a frame looking unanswered. This reads nothing either.
+        """
+        return self._ack_places.ids_after(arrived)
+
     def close(self) -> None:
         self._closed = True
         self._serial.close()
@@ -292,6 +311,9 @@ class MockTransport:
     def acks_arrived(self) -> int:
         """A scripted ack arrives when consumed, matched to a write or not."""
         return self._ack_places.acks
+
+    def ack_ids_after(self, arrived: int) -> list[int]:
+        return self._ack_places.ids_after(arrived)
 
     def close(self) -> None:
         self._closed = True

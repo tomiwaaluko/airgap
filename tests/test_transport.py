@@ -248,6 +248,54 @@ def test_mock_counts_a_scripted_ack_when_it_arrives_matched_or_not() -> None:
     assert transport.acks_arrived() == 3
 
 
+def test_serial_lists_ack_ids_in_arrival_order_after_a_count() -> None:
+    """An ack read before a caller looked is skipped by passing the count then."""
+    serial = _FakeSerial(
+        [b'{"id":7,"ok":true}\n', _TICK_1000 + b'{"id":1,"ok":true}\n' + _TICK_2000]
+    )
+    transport = SerialTransport("COM_TEST", serial_factory=lambda **_: serial)
+
+    transport.poll_ticks()
+    before = transport.acks_arrived()
+    assert asyncio.run(transport.write(b'{"id":1,"cmd":"ping"}\n')) == Ack(1, True)
+
+    assert before == 1
+    assert transport.ack_ids_after(0) == [7, 1]
+    assert transport.ack_ids_after(before) == [1]
+    assert transport.ack_ids_after(transport.acks_arrived()) == []
+
+
+def test_serial_lists_only_the_ack_ids_it_still_keeps() -> None:
+    """An evicted id is missing, never invented, so it can only look unanswered."""
+    acks = b"".join(b'{"id":%d,"ok":true}\n' % n for n in range(1, 71))
+    serial = _FakeSerial([acks])
+    transport = SerialTransport("COM_TEST", serial_factory=lambda **_: serial)
+
+    transport.poll_ticks()
+
+    assert transport.acks_arrived() == 70
+    assert transport.ack_ids_after(0) == list(range(7, 71))
+    assert transport.ack_ids_after(68) == [69, 70]
+
+
+def test_mock_lists_ack_ids_when_they_arrive_matched_or_not() -> None:
+    transport = MockTransport(
+        [
+            b'{"id":7,"ok":true}\n',
+            _TICK_1000,
+            b'{"id":1,"ok":true}\n',
+            b'{"id":9,"ok":false,"err":"busy"}\n',
+        ]
+    )
+
+    assert asyncio.run(transport.write(b'{"id":1,"cmd":"ping"}\n')) == Ack(1, True)
+    assert transport.ack_ids_after(0) == [7, 1]
+
+    asyncio.run(_collect(transport.read_lines()))
+
+    assert transport.ack_ids_after(1) == [1, 9]
+
+
 def _collect_lines(lines: list[bytes]) -> list[Ack | BootEvent | TickEvent | None]:
     from airgap.protocol import decode
 
