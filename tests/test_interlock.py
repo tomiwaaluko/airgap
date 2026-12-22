@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections import deque
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import suppress
 
 import pytest
@@ -2894,7 +2894,8 @@ class _LineRig:
     write may move the host clock on by up to its deadline, so a step never
     takes it back. A boot line read off the wire is answered as the broker
     answers one: the armed request is disarmed. Lines wait on the host
-    unless a step drains them.
+    unless a step drains them. `audit_hook` sees each audit event as it is
+    recorded, so a test can make writing one take host time.
     """
 
     def __init__(self) -> None:
@@ -2915,10 +2916,9 @@ class _LineRig:
             on_resolve_pending=lambda request_id, verdict: self.released.append(
                 (request_id, verdict)
             ),
-            on_audit=lambda event, request_id, payload: self.audits.append(
-                (event, request_id, payload)
-            ),
+            on_audit=self._audited,
         )
+        self.audit_hook: Callable[[str], None] | None = None
         self.now_ms = 0
         self.request = RID
         self.boots = 0
@@ -3014,6 +3014,11 @@ class _LineRig:
 
     def recorded(self, event: AuditEvent) -> list[object]:
         return [payload for name, _, payload in self.audits if name == event]
+
+    def _audited(self, event: str, request_id: str | None, payload: object) -> None:
+        self.audits.append((event, request_id, payload))
+        if self.audit_hook is not None:
+            self.audit_hook(event)
 
     async def _feed(self, line: bytes) -> None:
         self._fed += 1
@@ -3593,5 +3598,202 @@ def test_recovery_bound_after_lost_acks_when_arm_is_over_30_s_old(
         await rig.drain_through(press)
 
         _assert_outcome(rig, RID, honoured=True, relay_gated=True)
+
+    _run(scenario())
+
+
+_SHY_MS = 38_350
+"""(_SHY_MS + 30_000) / 1000 - _SHY_MS / 1000 is 29.999999999999993 in floats."""
+
+
+async def _arm_other_at(rig: _LineRig, ms: int, *, relay_gated: bool) -> None:
+    """Disarm the first request at once, then arm a second at exactly `ms`."""
+    rig.supervisor.disarm()
+    await rig.run_to(ms - 1, drain=True)
+    rig.at(ms)
+    await rig.arm(OTHER, relay_gated=relay_gated)
+
+
+@pytest.mark.usefixtures("_ack_deadline_in_host_time")
+@pytest.mark.parametrize("relay_gated", [True, False])
+@pytest.mark.parametrize(
+    ("judged_after_ms", "honoured"),
+    [(28_000, True), (29_900, True), (30_000, False)],
+)
+def test_a_press_exactly_30_000_s_after_the_arm_that_dates_it_is_refused(
+    judged_after_ms: int, honoured: bool, relay_gated: bool
+) -> None:
+    """The arm is written at 38.35 s and the press goes out in that millisecond.
+
+    No ping is acked ahead of the press, so the arm alone dates it. Judged at
+    68.35 s it is 30.000 s old, but 68.35 - 38.35 is 29.999999999999993 in
+    floating point, which passed a `< 30.0` test. Ages of 28.0 and 29.9 s
+    still approve.
+    """
+
+    async def scenario() -> None:
+        rig = _LineRig()
+        await rig.start(relay_gated=relay_gated)
+        await _arm_other_at(rig, _SHY_MS, relay_gated=relay_gated)
+        press = rig.press_now()
+        await rig.run_to(_SHY_MS + judged_after_ms, drain=False)
+
+        await rig.drain_through(press)
+
+        _assert_outcome(rig, OTHER, honoured=honoured, relay_gated=relay_gated)
+
+    _run(scenario())
+
+
+@pytest.mark.usefixtures("_ack_deadline_in_host_time")
+@pytest.mark.parametrize("relay_gated", [True, False])
+@pytest.mark.parametrize(
+    ("judged_after_ms", "honoured"),
+    [(28_000, True), (29_900, True), (30_000, False)],
+)
+def test_a_press_exactly_30_000_s_after_the_write_a_ping_dates_it_from_is_refused(
+    judged_after_ms: int, honoured: bool, relay_gated: bool
+) -> None:
+    """An LED, then a ping, then the press, all in the millisecond at 38.35 s.
+
+    The arm is 38 s old, so only the ping can vouch, from the LED written
+    just before it. Judged at 68.35 s the press is 30.000 s old, but the
+    floating-point difference is 29.999999999999993. Ages of 28.0 and 29.9 s
+    still approve.
+    """
+
+    async def scenario() -> None:
+        rig = _LineRig()
+        await rig.start(relay_gated=relay_gated)
+        await rig.run_to(_SHY_MS - 600, drain=True)
+        await rig.run_to(_SHY_MS - 1, drain=False, looks=False)
+        rig.at(_SHY_MS)
+        await rig.send_led()
+        await rig.supervisor.check_watchdog()
+        assert rig.ping_times()[-1] == _SHY_MS
+        press = rig.press_now()
+        await rig.run_to(_SHY_MS + judged_after_ms, drain=False)
+
+        await rig.drain_through(press)
+
+        _assert_outcome(rig, RID, honoured=honoured, relay_gated=relay_gated)
+
+    _run(scenario())
+
+
+@pytest.mark.usefixtures("_ack_deadline_in_host_time")
+@pytest.mark.parametrize(
+    ("handled_for_ms", "closed"), [(29_900, True), (30_000, False)]
+)
+def test_a_close_exactly_30_000_s_after_its_press_was_handled_is_refused(
+    handled_for_ms: int, closed: bool
+) -> None:
+    """Writing the button audit row takes host time before the close goes out.
+
+    The press is handled at 38.35 s, in the arm's millisecond, and Rule 4a
+    resolves it. The close is checked again when it is sent: at 68.35 s
+    the press was handled 30.000 s before, 29.999999999999993 in floating
+    point. That close is refused, and loudly; one 29.9 s later still goes out.
+    A consent-channel press has no such second check: its verdict is minted
+    in the instant it is handled.
+    """
+
+    async def scenario() -> None:
+        rig = _LineRig()
+        await rig.start(relay_gated=True)
+        await _arm_other_at(rig, _SHY_MS, relay_gated=True)
+        press = rig.press_now()
+
+        def slow_button_audit(event: str) -> None:
+            if event == AuditEvent.BUTTON:
+                rig.at(rig.now_ms + handled_for_ms)
+
+        rig.audit_hook = slow_button_audit
+
+        await rig.drain_through(press)
+
+        assert rig.resolves == [(OTHER, Verdict.APPROVED, DecidedBy.HUMAN)]
+        if closed:
+            assert len(rig.closes()) == 1
+            assert rig.recorded(AuditEvent.RELAY_OPENED) == []
+        else:
+            assert rig.closes() == []
+            assert rig.recorded(AuditEvent.RELAY_OPENED) == [
+                {"fault": "close_failed", "reason": "interlock condition 5 failed"}
+            ]
+
+    _run(scenario())
+
+
+@pytest.mark.usefixtures("_ack_deadline_in_host_time")
+@pytest.mark.parametrize("relay_gated", [True, False])
+@pytest.mark.parametrize(
+    ("judged_at_ms", "honoured"), [(68_250, True), (68_350, False)]
+)
+def test_a_press_its_device_clock_puts_exactly_30_000_s_back_is_refused(
+    judged_at_ms: int, honoured: bool, relay_gated: bool
+) -> None:
+    """The device clock alone refuses, at exactly 30.000 s.
+
+    Every earlier tick is first seen 300 ms after it was sent; the tick sent
+    at 38.0 s is seen at 38.05 s. The press, sent after the arm at 38.4 s,
+    says it was stamped 300 ms after that tick, so at 68.35 s it is at least
+    30.000 s old by the device's own account: 29.999999999999996 in floating
+    point. The arm, 29.95 s old, would vouch. Judged 100 ms sooner the press
+    is 29.9 s old by that account and approves.
+    """
+
+    async def scenario() -> None:
+        rig = _LineRig()
+        await rig.start(relay_gated=relay_gated)
+        rig.supervisor.disarm()
+        for second in range(1, 38):
+            await rig.run_to(second * 1000 + 299, drain=True, looks=False)
+            rig.at(second * 1000 + 300)
+            await rig.supervisor.check_watchdog()
+        await rig.run_to(38_049, drain=True, looks=False)
+        rig.at(38_050)
+        await rig.supervisor.check_watchdog()
+        rig.at(38_400)
+        await rig.arm(OTHER, relay_gated=relay_gated)
+        press = rig.port.send(_press_line(38_400, req=OTHER))
+        await rig.run_to(judged_at_ms, drain=False, looks=False)
+
+        await rig.drain_through(press)
+
+        _assert_outcome(rig, OTHER, honoured=honoured, relay_gated=relay_gated)
+
+    _run(scenario())
+
+
+@pytest.mark.usefixtures("_ack_deadline_in_host_time")
+@pytest.mark.parametrize("relay_gated", [True, False])
+@pytest.mark.parametrize(("ahead_ms", "honoured"), [(101, True), (102, False)])
+def test_a_press_t_exactly_past_what_drift_allows_after_a_ping_is_refused(
+    ahead_ms: int, honoured: bool, relay_gated: bool
+) -> None:
+    """A ping at 17.0 s, then the tick, then a press read 100 ms later.
+
+    Between the ping's write and the press the host had 100 ms, so with 1%
+    drift and a millisecond for `millis()` the device may have counted 102 ms
+    from the tick, not more: a press stamped 102 ms after it is a `t` the
+    tick rules out. (17.1 - 17.0) * 1000 * 1.01 is 101.00000000000144 in
+    floating point, which let it through. One stamped 101 ms after approves.
+    """
+    ping_ms = 17_000
+
+    async def scenario() -> None:
+        rig = _LineRig()
+        await rig.start(relay_gated=relay_gated)
+        await rig.run_to(ping_ms - 600, drain=True)
+        await rig.run_to(ping_ms - 1, drain=False, looks=False)
+        await rig.run_to(ping_ms, drain=True)
+        assert rig.ping_times()[-1] == ping_ms
+        rig.at(ping_ms + 100)
+        rig.port.send(_press_line(100 + ping_ms + ahead_ms))
+
+        await rig.drain_rest()
+
+        _assert_outcome(rig, RID, honoured=honoured, relay_gated=relay_gated)
 
     _run(scenario())

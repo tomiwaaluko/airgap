@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import re
 import time
 from collections import deque
@@ -56,6 +57,7 @@ _RELAY_WINDOW_S = 1.0
 _LCD_WIDTH = 16
 _INTERLOCK_WINDOW_S = 30.0
 _INTERLOCK_WINDOW_MS = 30_000
+_INTERLOCK_WINDOW_US = 30_000_000
 _TICK_ARRIVALS_KEPT = 64
 _WRITES_KEPT = 512
 _DEVICE_CLOCK_DRIFT = 0.01
@@ -957,7 +959,7 @@ class Supervisor:
             return 4
         if (
             self._approve_host_at is not None
-            and self._clock() - self._approve_host_at >= _INTERLOCK_WINDOW_S
+            and _us_up(self._clock() - self._approve_host_at) >= _INTERLOCK_WINDOW_US
         ):
             return 5
         if (
@@ -998,23 +1000,27 @@ class Supervisor:
         old look seconds old. Device time may still refuse: each sighting
         gives an age the press has at least, and a `t` the ticks before it
         rule out is not evidence about this press at all.
+
+        Every age is compared in whole microseconds rounded towards refusing
+        (`_us_up`), never as a float: 68.35 - 38.35 is 29.999999999999993,
+        which passed a `< 30.0` test for a press 30.000 s old.
         """
         now = self._clock()
         if any(
-            self._least_age_s(sighting, press_t, now) >= _INTERLOCK_WINDOW_S
+            self._least_age_us(sighting, press_t, now) >= _INTERLOCK_WINDOW_US
             for sighting in self._tick_arrivals
         ):
             return False
         if not self._press_t_consistent(press_t, now):
             return False
         bounds = [
-            now - ping.since
+            _us_up(now - ping.since)
             for ping in self._pings
             if ping.lines_before < self._approve_lines_read
         ]
         if self._arm_sent_at is not None:
-            bounds.append(now - self._arm_sent_at)
-        return bool(bounds) and min(bounds) < _INTERLOCK_WINDOW_S
+            bounds.append(_us_up(now - self._arm_sent_at))
+        return bool(bounds) and min(bounds) < _INTERLOCK_WINDOW_US
 
     def _press_t_consistent(self, press_t: int, now: float) -> bool:
         """A `t` the ticks before the press rule out is a corrupted frame (F4).
@@ -1034,7 +1040,8 @@ class Supervisor:
         sent after the ping was written, so a true `t` still passes; only a
         stray line standing in for that ack can make it refuse a true one,
         which fails closed. The earlier time would let through a `t` inflated
-        by as much as the gap between the two writes.
+        by as much as the gap between the two writes. The host's elapsed time
+        is rounded down to whole microseconds, so float error only refuses.
         """
         tick_t = self._approve_prev_tick_t
         if tick_t is None:
@@ -1048,16 +1055,18 @@ class Supervisor:
         ]
         if not written:
             return True
-        elapsed_ms = (now - max(written)) * 1000 * (1 + _DEVICE_CLOCK_DRIFT)
-        return press_t - tick_t - _MILLIS_RESOLUTION_MS < elapsed_ms
+        elapsed_us = math.floor(
+            (now - max(written)) * 1_000_000 * (1 + _DEVICE_CLOCK_DRIFT)
+        )
+        return (press_t - tick_t - _MILLIS_RESOLUTION_MS) * 1_000 < elapsed_us
 
     @staticmethod
-    def _least_age_s(sighting: _Sighting, press_t: int, now: float) -> float:
+    def _least_age_us(sighting: _Sighting, press_t: int, now: float) -> int:
         before_ms = press_t - sighting.tick_t
         drift_ms = 0.0
         if before_ms > _INTERLOCK_WINDOW_MS:
             drift_ms = before_ms * _DEVICE_CLOCK_DRIFT
-        return (now - sighting.seen_at) - (before_ms + drift_ms) / 1000
+        return _us_up((now - sighting.seen_at) - (before_ms + drift_ms) / 1000)
 
     def _ensure_human_resolved(self) -> None:
         if self._human_resolved or self._armed is None:
@@ -1170,6 +1179,19 @@ class Supervisor:
     ) -> None:
         if self._on_audit is not None:
             self._on_audit(event, request_id, payload)
+
+
+def _us_up(seconds: float) -> int:
+    """Host seconds as whole microseconds, rounded up: an age errs towards old.
+
+    Host time is a float, so a difference of two readings can land a hair
+    under the decimal value it stands for. Rounding an age up to the next
+    microsecond refuses there instead; a microsecond is far below anything a
+    press 28.0 or 29.9 s old depends on. A monotonic reading under 2**32 s
+    carries less than half a microsecond of float error, so no difference
+    of two readings is off by a whole one.
+    """
+    return math.ceil(seconds * 1_000_000)
 
 
 def _lcd_field(value: str) -> str:
