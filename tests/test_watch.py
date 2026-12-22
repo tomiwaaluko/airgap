@@ -326,7 +326,8 @@ async def _live_run_keeps_long_tool_args_and_literal_markup() -> None:
         with pytest.raises(_StopWatch):
             await watcher.run()
         exported = live.export_text()
-        assert "".join(ch for ch in exported if ch == "W") == long_arg
+        code_ws = str(armed["short_code"]).count("W")
+        assert exported.count("W") - code_ws == len(long_arg)
         assert hijack in exported
         assert max((len(line) for line in exported.splitlines()), default=0) <= 40
     finally:
