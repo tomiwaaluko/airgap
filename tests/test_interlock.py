@@ -7,6 +7,7 @@ import json
 from collections import Counter, deque
 from collections.abc import AsyncIterator, Callable
 from contextlib import suppress
+from itertools import pairwise
 
 import pytest
 from hypothesis import HealthCheck, given, settings
@@ -28,17 +29,27 @@ from airgap.protocol import (
     BootEvent,
     ButtonEvent,
     DisarmCommand,
+    FlagCommand,
     IdAllocator,
+    LcdCommand,
     LeaseExpiredEvent,
     LedCommand,
     RelayCommand,
     RelayRenewCommand,
     TickEvent,
+    ToneCommand,
     decode,
 )
 from airgap.supervisor import Supervisor, SupervisorRejection
 from airgap.transport import AckTimeout, SerialTransport
-from airgap.vocab import AckErrorCode, AuditEvent, DecidedBy, LedState, Verdict
+from airgap.vocab import (
+    AckErrorCode,
+    AuditEvent,
+    DecidedBy,
+    LedState,
+    TonePattern,
+    Verdict,
+)
 
 RID = "a91f3c2e"
 OTHER = "deadbeef"
@@ -2987,12 +2998,14 @@ class _LineRig:
         self.now_ms = ms
         self.clock.t = max(self.clock.t, ms / 1000)
 
-    def press_now(self) -> bytes:
-        """The press goes out at the host clock, which a write may have moved on."""
+    def press_now(self, *, stamped_ahead_ms: int = 0) -> bytes:
+        """The press goes out at the host clock, which a write may have moved on.
+
+        Its `t` can be stamped ahead of the device clock, as a corrupted frame's.
+        """
         self.now_ms = max(self.now_ms, self.port.now_ms)
-        return self.port.send(
-            _press_line(self._device_t(self.now_ms), req=self.request)
-        )
+        t = self._device_t(self.now_ms) + stamped_ahead_ms
+        return self.port.send(_press_line(t, req=self.request))
 
     async def drain_rest(self) -> None:
         self.transport.poll_ticks()
@@ -3834,8 +3847,8 @@ def test_a_burst_of_140_late_acks_in_one_read_leaves_no_frame_owed(
         await rig.run_to(rig.now_ms + 70_000, drain=True)
 
         assert rig.port.flush() >= 140
-        await rig.run_to(rig.now_ms + 50, drain=True)
         rig.port.latency_ms = 0
+        await rig.run_to(rig.now_ms + 50, drain=True)
         rig.supervisor.disarm()
         await rig.run_to(rig.now_ms + 3_000, drain=True)
         await rig.arm(OTHER, relay_gated=relay_gated)
@@ -3848,5 +3861,143 @@ def test_a_burst_of_140_late_acks_in_one_read_leaves_no_frame_owed(
 
         _assert_outcome(rig, OTHER, honoured=honoured, relay_gated=relay_gated)
         assert rig.released == []
+
+    _run(scenario())
+
+
+async def _lose_led_acks(rig: _LineRig, lost: int) -> int:
+    """Lose `lost` LED acks back to back; return when the last timed out."""
+    for _ in range(lost):
+        with pytest.raises(AckTimeout):
+            await rig.send_led(lost=True)
+    return max(rig.now_ms, rig.port.now_ms)
+
+
+@pytest.mark.usefixtures("_ack_deadline_in_host_time")
+@pytest.mark.parametrize("lost", [2, 4, 6])
+def test_pings_with_frames_owed_take_at_most_half_the_command_rate(lost: int) -> None:
+    """Frames owed for good bring pings closer together, never past half the rate.
+
+    Lost acks a second after the arm leave `lost` frames owed for good. Pings
+    then come at least 250 ms apart, so no more than four go out in any
+    second, and one is only written while it leaves at least five of the ten
+    per-second slots free. Rounds of up to four pings every 500 ms took eight.
+    """
+
+    async def scenario() -> None:
+        rig = _LineRig()
+        await rig.start(relay_gated=True)
+        await rig.run_to(1_000, drain=True)
+        fault_ms = await _lose_led_acks(rig, lost)
+        await rig.run_to(fault_ms + 10_000, drain=True)
+
+        pings = [ms for ms in rig.ping_times() if ms >= fault_ms + 1_000]
+        writes = [ms for ms, _ in rig.port.writes]
+        assert len(pings) >= 20
+        assert min(later - ms for ms, later in pairwise(pings)) >= 250
+        for ms in pings:
+            assert sum(1 for at in writes if ms - 1_000 < at <= ms) <= 5
+
+    _run(scenario())
+
+
+@pytest.mark.usefixtures("_ack_deadline_in_host_time")
+def test_each_turn_of_the_loop_writes_at_most_one_ping() -> None:
+    """A ping can hold its caller for a whole ack deadline, so one per turn.
+
+    Four frames owed for good used to make every turn a round of four pings
+    written one after another, holding the watchdog or the line reader for
+    up to four deadlines.
+    """
+
+    async def scenario() -> None:
+        rig = _LineRig()
+        await rig.start(relay_gated=True)
+        await rig.run_to(1_000, drain=True)
+        fault_ms = await _lose_led_acks(rig, 4)
+        per_turn: list[int] = []
+        check_watchdog = rig.supervisor.check_watchdog
+        feed_line = rig.supervisor.feed_line
+
+        async def counted_check() -> None:
+            before = len(rig.pings())
+            await check_watchdog()
+            per_turn.append(len(rig.pings()) - before)
+
+        async def counted_feed(line: bytes) -> None:
+            before = len(rig.pings())
+            await feed_line(line)
+            per_turn.append(len(rig.pings()) - before)
+
+        rig.supervisor.check_watchdog = counted_check  # type: ignore[method-assign]
+        rig.supervisor.feed_line = counted_feed  # type: ignore[method-assign]
+        await rig.run_to(fault_ms + 5_000, drain=True)
+
+        assert max(per_turn) == 1
+        assert sum(per_turn) >= 10
+
+    _run(scenario())
+
+
+@pytest.mark.usefixtures("_ack_deadline_in_host_time")
+@pytest.mark.parametrize("lost", [3, 6])
+def test_a_drive_arm_s_five_frames_never_wait_behind_pings(lost: int) -> None:
+    """A re-drive sends LCD, LED, flag, tone and arm while pings run fast.
+
+    With frames owed for good, pings come faster, but every one leaves five
+    per-second slots free, so the re-drive's frames all go out in the
+    millisecond they are sent. Eight pings a second left room for two.
+    """
+
+    async def scenario() -> None:
+        rig = _LineRig()
+        await rig.start(relay_gated=True)
+        await rig.run_to(1_000, drain=True)
+        fault_ms = await _lose_led_acks(rig, lost)
+        ping_ms = await rig.run_to_ping(fault_ms + 3_000)
+        written = len(rig.port.writes)
+        ids = IdAllocator(start=30_000)
+
+        await rig.supervisor.send(LcdCommand(id=ids.next(), l1="ls", l2="again"))
+        await rig.supervisor.send(LedCommand(id=ids.next(), state=LedState.AMBER))
+        await rig.supervisor.send(FlagCommand(id=ids.next(), up=True))
+        await rig.supervisor.send(
+            ToneCommand(id=ids.next(), pattern=TonePattern.ALERT, n=1)
+        )
+        await rig.supervisor.send(ArmCommand(id=ids.next(), req=RID))
+
+        sent = rig.port.writes[written:]
+        assert [payload["cmd"] for _, payload in sent] == [
+            "lcd",
+            "led",
+            "flag",
+            "tone",
+            "arm",
+        ]
+        assert {ms for ms, _ in sent} == {ping_ms}
+
+    _run(scenario())
+
+
+@pytest.mark.usefixtures("_ack_deadline_in_host_time")
+def test_pings_that_miss_their_deadline_come_no_faster_than_every_500_ms() -> None:
+    """On a lagging line every ping times out and stays owed until its ack lands.
+
+    A ping whose ack is late cannot vouch, so pinging faster could not help,
+    and each one holds its caller for a whole deadline. Pings stay 500 ms
+    apart however many are owed.
+    """
+
+    async def scenario() -> None:
+        rig = _LineRig()
+        await rig.start(relay_gated=True)
+        await _lag_line_port(rig, 2_000)
+        lag_ms = rig.now_ms
+        await rig.run_to(lag_ms + 10_000, drain=True)
+
+        pings = [ms for ms in rig.ping_times() if ms >= lag_ms]
+        assert len(pings) >= 15
+        assert min(later - ms for ms, later in pairwise(pings)) >= 500
+        assert not any(ping in rig.port.answered for ping in rig.pings()[-15:])
 
     _run(scenario())

@@ -63,7 +63,9 @@ _WRITES_KEPT = 512
 _DEVICE_CLOCK_DRIFT = 0.01
 _MILLIS_RESOLUTION_MS = 1
 _PING_INTERVAL_S = 0.5
-_PINGS_PER_ROUND = 4
+_PING_INTERVAL_MIN_S = 0.25
+_PING_SPREAD_S = 1.5
+_PING_RATE_HEADROOM = 5
 _RENEW_INTERVAL_S = 3.0
 _DEFAULT_DWELL_S = 60
 _ARM_DEAD_TIME_S = 2.0
@@ -154,6 +156,7 @@ class Supervisor:
         self._arm_write: _AckedWrite | None = None
         self._pings: list[_VouchingPing] = []
         self._last_ping_at: float | None = None
+        self._ping_missed = False
         self._writes_in_flight = 0
         self._written: deque[float] = deque(maxlen=_WRITES_KEPT)
         self._owed: dict[int, int] = {}
@@ -701,9 +704,9 @@ class Supervisor:
         each rewritten to the next frame's id, so excusing a frame on any
         later ack let one rewrite and one extra line make a press look a
         frame younger than it is. A frame owed for good costs one write of
-        slack for the life of the Supervisor, which rounds of pings absorb
-        (`_ping_if_due`); it never stops pings vouching. With more frames owed
-        than writes kept, a ping vouches for nothing.
+        slack for the life of the Supervisor, which closer pings absorb
+        (`_ping_interval_s`); it never stops pings vouching. With more frames
+        owed than writes kept, a ping vouches for nothing.
         """
         owed = sum(self._owed.values())
         if owed >= len(self._written):
@@ -721,42 +724,51 @@ class Supervisor:
         A ping whose ack comes before a press shows the press originated after
         the frame written just before the ping, or one further back for each
         frame then owed (`_note_ping`), and once the arm is 30 s old that is
-        the only thing condition 5 can pass on. A round of pings every 0.5 s
-        keeps that frame recent. A round is one ping, and one more for each
-        frame still owed, up to `_PINGS_PER_ROUND`, each written as soon as the
-        last is acked in time. Its last ping then vouches from the last frame
-        before the round, as a lone ping does when nothing is owed, so frames
-        owed for good cost no window until a round cannot cover them. Each
-        ping waits for any write in flight and for room under the global
-        rate, so it never queues, never displaces a command, and its own
-        timeout is the only one caught here; it ends the round, so a device
-        that stopped listening loses one ping a round. A late ack proves
-        nothing and is no fault: Rule 5 still answers to ticks and relay acks,
-        not pings.
+        the only thing condition 5 can pass on. Pings 0.5 s apart keep that
+        frame recent, and closer together while frames are owed for good
+        (`_ping_interval_s`). One turn of the loop writes one ping at most,
+        because each can hold its caller, the watchdog or the line reader,
+        for a whole ack deadline. Each ping waits for any write in flight and
+        for room under the global rate with five slots to spare, so it never
+        queues, never displaces a command, and a disarm or a drive_arm's five
+        frames never wait behind pings. Its own timeout is the only one
+        caught here. A late ack proves nothing and is no fault: Rule 5 still
+        answers to ticks and relay acks, not pings.
         """
         if not self._may_ping():
             return
         now = self._clock()
-        if (
-            self._last_ping_at is not None
-            and now - self._last_ping_at < _PING_INTERVAL_S
-        ):
-            return
+        if self._last_ping_at is not None:
+            since_last_us = _us_up(now - self._last_ping_at)
+            if since_last_us < _us_up(self._ping_interval_s()):
+                return
         self._last_ping_at = now
-        generation = self._arm_generation
-        for written in range(1, _PINGS_PER_ROUND + 1):
-            try:
-                await self.send(PingCommand(id=self._internal_ids.next()))
-            except AckTimeout:
-                _log.info("ping ack missed its deadline; it vouches for no press")
-                return
-            self._settle_acks()
-            if (
-                written > sum(self._owed.values())
-                or self._arm_generation != generation
-                or not self._may_ping()
-            ):
-                return
+        try:
+            await self.send(PingCommand(id=self._internal_ids.next()))
+        except AckTimeout:
+            self._ping_missed = True
+            _log.info("ping ack missed its deadline; it vouches for no press")
+            return
+        self._ping_missed = False
+
+    def _ping_interval_s(self) -> float:
+        """Space pings so frames owed for good cost a press little of its window.
+
+        With n frames owed a ping vouches from the write n+1 before it. With
+        pings d apart and nothing else written, a press sent just before the
+        next ping is then at most (n+2)d younger than the write that dates
+        it. So d keeps (n+2)d within 1.5 s, from 0.5 s down to 0.25 s, which
+        it can for up to four frames owed; beyond that each costs a press
+        0.25 s more. Nothing owed or one frame owed leaves pings 0.5 s apart.
+        After a ping missed its deadline the line is not answering in time,
+        and a ping whose ack is late cannot vouch, so pinging faster could
+        not help: 0.5 s until one is answered in time again.
+        """
+        if self._ping_missed:
+            return _PING_INTERVAL_S
+        owed = sum(self._owed.values())
+        spread = _PING_SPREAD_S / (owed + 2)
+        return min(_PING_INTERVAL_S, max(_PING_INTERVAL_MIN_S, spread))
 
     def _may_ping(self) -> bool:
         return not (
@@ -767,8 +779,12 @@ class Supervisor:
             or self._in_safe_state
             or self._writes_in_flight
             or self._global_queue
-            or not self._global_has_room()
+            or not self._ping_has_room()
         )
+
+    def _ping_has_room(self) -> bool:
+        self._prune(self._sent_global, _GLOBAL_WINDOW_S)
+        return len(self._sent_global) < _GLOBAL_RATE - _PING_RATE_HEADROOM
 
     async def _after_write(
         self,
