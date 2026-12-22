@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from typing import TextIO, cast
 
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session, sessionmaker
 
 from airgap.audit import append
@@ -132,24 +133,37 @@ def load_demo_state(session: Session) -> tuple[list[PolicyRule], RequestStore]:
 def policy_writer(
     factory: sessionmaker[Session],
 ) -> Callable[[PolicyRule, str], None]:
-    """Write a policy row through to Postgres, one transaction per row.
+    """Write a policy row's action through to Postgres, one statement per row.
 
     The broker holds the policy table in memory and loads it only at startup,
     so a NEVER block written nowhere else was gone after a restart, against
-    DESIGN §12 Q1.
+    DESIGN §12 Q1. A row the table already holds keeps its `min_dial`,
+    `relay_gated` and `dwell_s`: the broker's copy was read at its startup
+    and may be stale or missing, and storing it whole put defaults over a
+    `relay_gated` row edited since. A missing row is inserted whole. One
+    `INSERT ... ON CONFLICT` decides which, so a row written between a read
+    and a write cannot make the statement fail.
     """
 
     def write(rule: PolicyRule, updated_by: str) -> None:
+        stmt = insert(Policy).values(
+            tool_pattern=rule.tool_pattern,
+            min_dial=rule.min_dial,
+            action=_action(rule.action).value,
+            relay_gated=rule.relay_gated,
+            dwell_s=rule.dwell_s,
+            updated_at=datetime.now(UTC),
+            updated_by=updated_by,
+        )
         with factory() as session, session.begin():
-            session.merge(
-                Policy(
-                    tool_pattern=rule.tool_pattern,
-                    min_dial=rule.min_dial,
-                    action=_action(rule.action).value,
-                    relay_gated=rule.relay_gated,
-                    dwell_s=rule.dwell_s,
-                    updated_at=datetime.now(UTC),
-                    updated_by=updated_by,
+            session.execute(
+                stmt.on_conflict_do_update(
+                    index_elements=[Policy.tool_pattern],
+                    set_={
+                        "action": stmt.excluded.action,
+                        "updated_at": stmt.excluded.updated_at,
+                        "updated_by": stmt.excluded.updated_by,
+                    },
                 )
             )
 

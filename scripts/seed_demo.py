@@ -15,6 +15,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TextIO
 
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from airgap.audit import append
@@ -250,9 +251,15 @@ def history_for_tool(session: Session, tool_name: str) -> list[DecisionHistoryEn
 
 
 def seed_policies(session: Session, *, now: datetime) -> None:
+    """Insert each demo row the table lacks, and touch no row it holds.
+
+    Merged over the table, a re-run put a NEVER block back to `escalate`,
+    and DESIGN §12 Q1 makes NEVER persist.
+    """
     for row in DEMO_POLICIES:
-        session.merge(
-            Policy(
+        session.execute(
+            insert(Policy)
+            .values(
                 tool_pattern=row.tool_pattern,
                 min_dial=row.min_dial,
                 action=row.action.value,
@@ -261,6 +268,7 @@ def seed_policies(session: Session, *, now: datetime) -> None:
                 updated_at=now,
                 updated_by=UPDATED_BY,
             )
+            .on_conflict_do_nothing(index_elements=[Policy.tool_pattern])
         )
 
 

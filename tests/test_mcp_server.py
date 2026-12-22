@@ -11,7 +11,7 @@ from typing import Any, cast
 import httpx
 import mcp
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from httpx import ASGITransport, AsyncClient
 from mcp import Client, ClientSession
 from mcp.server.mcpserver import MCPServer
@@ -318,6 +318,34 @@ async def _other_refusals_are_denied() -> None:
         assert _text(result) == (
             f"DENIED: broker refused the request (HTTP {status})"
         ), status
+
+
+def test_a_success_status_without_a_json_verdict_is_a_denied_text_block() -> None:
+    _run(_success_without_verdict_is_denied())
+
+
+def _bodyless_broker(status: int, body: bytes) -> FastAPI:
+    app = FastAPI()
+
+    @app.post("/request_approval")
+    async def answer() -> Response:
+        return Response(content=body, status_code=status, media_type="text/plain")
+
+    return app
+
+
+async def _success_without_verdict_is_denied() -> None:
+    """A 2xx is not a verdict until its body says so.
+
+    Parsing a 204, or any 2xx body that is not JSON, raised out of the tool,
+    and an actor reads a tool error as transient and retries.
+    """
+    for status, body in ((204, b""), (200, b"approved"), (200, b"")):
+        app = _bodyless_broker(status, body)
+        async with _mcp_against_http(app, agent_token="agent-token") as client:
+            result = await client.call_tool("request_approval", TOOL_ARGS)
+        assert result.is_error is False, status
+        assert _text(result) == "DENIED: (no reason given)", (status, body)
 
 
 def test_call_holds_until_broker_event_then_returns() -> None:

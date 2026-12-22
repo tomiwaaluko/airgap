@@ -131,7 +131,8 @@ async def _call_broker(
     gets a denial and no other request is touched. Every other refusal, an
     oversized body or the rate limit included, is a denial too rather than a
     raised error: spec/03 returns one text block, and an actor that sees an
-    error takes it as transient and retries.
+    error takes it as transient and retries. So is a success status whose
+    body is not a JSON verdict, such as a 204: parsing it raised.
     """
     try:
         content = json.dumps(
@@ -164,7 +165,10 @@ async def _call_broker(
                 response.status_code,
                 f"DENIED: broker refused the request (HTTP {response.status_code})",
             )
-        payload = response.json()
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = None
     finally:
         if owns_client:
             await client.aclose()

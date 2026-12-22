@@ -71,6 +71,9 @@ SHORT_CODE_LEN = 4
 MAX_TOOL_ARGS_DEPTH = 32
 MAX_RECORD_BYTES = 64 * 1024
 MAX_BODY_BYTES = 4 * MAX_RECORD_BYTES
+SMALLINT_MIN = -32_768
+SMALLINT_MAX = 32_767
+POLICY_WRITE_RETRY_S = 5.0
 _SHORT_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 _CSRF_COOKIE = "airgap_csrf"
 _CSRF_HEADER = "x-csrf-token"
@@ -264,10 +267,16 @@ class ApprovalOut(BaseModel):
 
 
 class PolicyUpdate(BaseModel):
+    """`min_dial` and `dwell_s` are smallint columns in spec/05.
+
+    Unbounded, an edit the table cannot hold sat in the live table, and a
+    NEVER pressed on that row could not be stored.
+    """
+
     action: PolicyAction
-    min_dial: int
+    min_dial: int = Field(ge=SMALLINT_MIN, le=SMALLINT_MAX)
     relay_gated: bool = False
-    dwell_s: int = 60
+    dwell_s: int = Field(default=60, ge=SMALLINT_MIN, le=SMALLINT_MAX)
 
 
 class Broker:
@@ -329,6 +338,8 @@ class Broker:
         self._started = False
         self._hold_arm_until = 0.0
         self._never_requests: set[str] = set()
+        self._unwritten_blocks: dict[str, PolicyRule] = {}
+        self._block_write_retry_at = 0.0
         self.audit_events: list[tuple[str, str | None, object]] = []
         self._install_supervisor_hooks()
 
@@ -368,9 +379,20 @@ class Broker:
             name == AuditEvent.BUTTON
             and request_id is not None
             and isinstance(payload, Mapping)
-            and payload.get("which") == "never"
         ):
+            self._note_press(request_id, payload.get("which"))
+
+    def _note_press(self, request_id: str, which: object) -> None:
+        """Only the press that resolves a request may make it NEVER.
+
+        A NEVER press whose `resolved` row failed to record left the mark in
+        place, and the next press on that request, a plain DENY, blocked the
+        tool. Every audited press replaces the last one's mark.
+        """
+        if which == "never":
             self._never_requests.add(request_id)
+        else:
+            self._never_requests.discard(request_id)
 
     async def startup(self) -> None:
         """Disarm, open the relay, and refuse any inherited pending rows."""
@@ -392,10 +414,12 @@ class Broker:
             )
 
     async def pump(self) -> None:
-        """Advance watchdog, expiry, and FIFO arming from the injected clock."""
+        """Advance watchdog, expiry, FIFO arming and NEVER retries from the clock."""
         await self.supervisor.check_watchdog()
         await self._expire_due()
         await self._try_arm_next()
+        if self._unwritten_blocks and self._clock() >= self._block_write_retry_at:
+            self._write_blocks_through()
 
     async def on_event(self, ev: Event) -> None:
         if isinstance(ev, BootEvent):
@@ -553,9 +577,17 @@ class Broker:
         the arm's own LCD was dropped. Arming waits out one LCD window after
         each write for the same reason, held before awaiting the write so an
         incoming request cannot arm during the ack wait.
+
+        A frame Rule 3 would queue is not sent at all, and neither is one in
+        the safe state. Queued, it was written on some later send or tick,
+        possibly once a request had armed: behind it the arm's own LCD could
+        be the third in a second and be dropped, and a send that first wrote
+        the queue could outlast the hold. Sent only when the Supervisor can
+        write it at once, it reaches the port before anything else runs, so
+        the hold times the write it covers.
         """
         if (
-            not self.supervisor.healthy
+            not self.supervisor.can_write_now()
             or self._armed_id is not None
             or self.store.pending()
         ):
@@ -632,6 +664,7 @@ class Broker:
                 return
             if self._clock() < self._hold_arm_until:
                 return
+            self._resolve_blocked_queue()
             while self._queue:
                 request_id = self._queue[0]
                 row = self.store.get(request_id)
@@ -720,19 +753,28 @@ class Broker:
     def _apply_supervisor_resolve(
         self, request_id: str, verdict: str, decided_by: str
     ) -> None:
+        """NEVER blocks before the verdict is applied, and is stored after.
+
+        Nothing awaits between the block and the release, so no request can
+        see the tool unblocked. The store is the slowest step and may fail, so
+        the human's verdict, and the refusal of every queued request the
+        block now covers, never wait on it.
+        """
         row = self.store.get(request_id)
         if row is None or row.verdict is not None:
             self._never_requests.discard(request_id)
             return
-        if (
+        never = (
             verdict == Verdict.DENIED
             and decided_by == DecidedBy.HUMAN
             and request_id in self._never_requests
-        ):
-            self._never_requests.discard(request_id)
-            self._block_tool(row.tool_name)
+        )
+        blocked = self._block_tool(row.tool_name) if never else None
         reason = "approved" if verdict == Verdict.APPROVED else str(verdict)
         self._finalize(row, verdict, decided_by, reason, audit=False)
+        if blocked is not None:
+            self._resolve_blocked_queue()
+            self._persist_block(blocked)
 
     def _apply_link_lost(self, request_id: str, verdict: str) -> None:
         row = self.store.get(request_id)
@@ -848,7 +890,49 @@ class Broker:
             )
         return entries
 
-    def _block_tool(self, tool_name: str) -> None:
+    def _policy_blocks(self, tool_name: str) -> bool:
+        rule = self._current_rule(tool_name)
+        return rule is not None and rule.action is PolicyAction.BLOCK
+
+    def _resolve_blocked_queue(self) -> None:
+        """Refuse every queued request whose tool a policy now blocks (T4).
+
+        A request queued before NEVER, or before an edit to `block`, kept its
+        place and armed after the dead time, so an APPROVE press on it
+        approved the tool the human had refused. A refusal whose audit fails
+        still releases its caller (F8) and is logged rather than raised: this
+        runs inside a press and an HTTP edit, neither of which it may abort.
+        """
+        for request_id in list(self._queue):
+            row = self.store.get(request_id)
+            if row is None or row.verdict is not None:
+                continue
+            if not self._policy_blocks(row.tool_name):
+                continue
+            try:
+                self._audit(
+                    AuditEvent.POLICY_OVERRIDE,
+                    row.id,
+                    {
+                        "from": PolicyAction.ESCALATE.value,
+                        "to": PolicyAction.BLOCK.value,
+                    },
+                )
+                self._finalize(
+                    row,
+                    Verdict.DENIED,
+                    DecidedBy.POLICY,
+                    "blocked by policy",
+                    audit=True,
+                )
+            except Exception:
+                if row.verdict is None:
+                    self._release(
+                        row, Verdict.DENIED, DecidedBy.POLICY, "blocked by policy"
+                    )
+                _log.exception("refusal of blocked request %s not audited", row.id)
+
+    def _block_tool(self, tool_name: str) -> PolicyRule:
         """Block in place: the first match governs other tools, so move no row.
 
         Deleting the exact row and appending the block let whatever broader row
@@ -858,9 +942,9 @@ class Broker:
         matching block governs wherever it sits (`governing_rule`), so a
         broader row ahead of it no longer shadows the press.
 
-        The block takes effect here first and is then written through, so a
-        store that fails cannot delay it; the failure is logged and the block
-        holds until a restart. DESIGN §12 Q1 makes NEVER persist (T4).
+        The block takes effect here, in memory only. `_persist_block` stores
+        it once the verdict is applied, so a store that fails cannot delay it.
+        DESIGN §12 Q1 makes NEVER persist (T4).
         """
         pattern = literal_pattern(tool_name)
         blocked: _PolicyRow | None = None
@@ -877,12 +961,32 @@ class Broker:
                 updated_by="system",
             )
             self._policies.append(blocked)
+        return _as_rule(blocked)
+
+    def _persist_block(self, rule: PolicyRule) -> None:
         if self._on_policy_write is None:
             return
-        try:
-            self._on_policy_write(_as_rule(blocked), blocked.updated_by)
-        except Exception:
-            _log.exception("NEVER block for %r was not persisted", pattern)
+        self._unwritten_blocks[rule.tool_pattern] = rule
+        self._write_blocks_through()
+
+    def _write_blocks_through(self) -> None:
+        """Retry every NEVER the store has not yet taken, until it does.
+
+        Logged once and dropped, a refused write left the block in memory
+        only, and the next restart quietly revived the tool. The block already
+        holds in the running broker, so a retry only has to make it survive.
+        """
+        write = self._on_policy_write
+        if write is None:
+            return
+        for pattern, rule in list(self._unwritten_blocks.items()):
+            try:
+                write(rule, "system")
+            except Exception:
+                _log.exception("NEVER block for %r is not stored yet", pattern)
+                self._block_write_retry_at = self._clock() + POLICY_WRITE_RETRY_S
+                return
+            del self._unwritten_blocks[pattern]
 
     def pending_payload(self) -> dict[str, object]:
         armed_row = self.store.get(self._armed_id) if self._armed_id else None
@@ -948,8 +1052,10 @@ class Broker:
         for index, row in enumerate(self._policies):
             if row.tool_pattern == pattern:
                 self._policies[index] = replacement
-                return
-        self._policies.append(replacement)
+                break
+        else:
+            self._policies.append(replacement)
+        self._resolve_blocked_queue()
 
     def audit_payload(self) -> dict[str, object]:
         return {

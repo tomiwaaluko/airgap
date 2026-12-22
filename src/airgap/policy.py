@@ -31,12 +31,15 @@ def matches_tool(tool_pattern: str, tool_name: str) -> bool:
 
 
 def literal_pattern(tool_name: str) -> str:
-    """A pattern that matches this one tool name and no other.
+    """A pattern that always matches `tool_name`, for the row NEVER writes.
 
     A NEVER row written as the bare name of a tool such as `x[y]` is a glob
-    for `xy` instead, so the pressed tool kept escalating. A name that already
-    matches itself is kept as written, so a literal `db.drop_*` still edits
-    the row that bears that pattern.
+    for `xy` instead, so the pressed tool kept escalating. Such a name, one
+    that does not match itself, has each `*`, `?` and `[` escaped as a
+    one-character set, and then matches that name and no other. A name that
+    already matches itself is kept as written, so a literal `db.drop_*` still
+    edits the row that bears that pattern; it also matches other names
+    (`db.drop_users`, or `xa` for `x?`), which only blocks more.
     """
     if matches_tool(tool_name, tool_name):
         return tool_name

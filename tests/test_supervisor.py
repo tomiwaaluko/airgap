@@ -337,6 +337,28 @@ def test_global_queue_overflow_drops_oldest_non_relay_never_a_relay() -> None:
     assert sent[11:] == list(range(12, 22))
 
 
+def test_can_write_now_only_when_nothing_is_queued_and_the_global_rate_has_room() -> (
+    None
+):
+    """A frame that must not be written late asks first: a queued one would be."""
+    supervisor, transport, clock, _ = _supervisor()
+    assert supervisor.can_write_now() is True
+
+    for index in range(10):
+        _run(supervisor.send(PingCommand(id=index + 1)))
+    assert supervisor.can_write_now() is False
+    _run(supervisor.send(PingCommand(id=11)))
+
+    clock.advance(1.0)
+    assert supervisor.can_write_now() is False
+    _run(supervisor.tick_cycle())
+    assert _ids(transport)[-1] == 11
+    assert supervisor.can_write_now() is True
+
+    _run(supervisor.enter_safe_state("test"))
+    assert supervisor.can_write_now() is False
+
+
 def test_tone_rate_limit_drops_second_tone_inside_two_seconds() -> None:
     supervisor, transport, clock, _ = _supervisor()
 

@@ -50,7 +50,7 @@ from airgap.policy import (
     literal_pattern,
     resolve,
 )
-from airgap.protocol import Ack, BootEvent, ButtonEvent, TickEvent
+from airgap.protocol import Ack, BootEvent, ButtonEvent, PingCommand, TickEvent
 from airgap.supervisor import Supervisor
 from airgap.transport import AckTimeout
 from airgap.vocab import AuditEvent, DecidedBy, PolicyAction, Verdict
@@ -1424,6 +1424,120 @@ async def _auto_approve_lcd_ack_timeout() -> None:
     assert _safe_state_payloads(harness) == []
 
 
+async def _saturate_global_rate(harness: Harness, *, first_id: int) -> None:
+    """Spend Rule 3's 10/s global budget so the next display frame queues."""
+    harness.clock.advance(1.0)
+    await harness.broker.on_event(_tick(t=int(harness.clock.t * 1000) + 100))
+    for offset in range(10):
+        await harness.supervisor.send(PingCommand(id=first_id + offset))
+
+
+def test_auto_approve_lcd_over_the_global_rate_is_skipped_not_written_later() -> None:
+    _run(_auto_approve_lcd_over_global_rate())
+
+
+async def _auto_approve_lcd_over_global_rate() -> None:
+    """I-9: Rule 3 writes a queued frame on a later send or tick, after an arm.
+
+    The hold can only time from the send, so an auto-approve LCD that was
+    queued instead of written could land once a request was armed. It must
+    never be written at all.
+    """
+    harness = _mixed_harness()
+    async with _client(harness) as client:
+        await _startup(harness)
+        await _saturate_global_rate(harness, first_id=1001)
+        before = len(harness.transport.writes)
+
+        await _auto_approve(harness, client)
+
+        harness.clock.advance(1.0)
+        await harness.broker.on_event(_tick(t=3_100))
+        await harness.broker.pump()
+        assert _lcd_frames(harness, before) == []
+
+
+def test_auto_approve_lcds_drained_late_cannot_crowd_out_the_arm_display() -> None:
+    _run(_auto_approve_lcds_drained_late())
+
+
+async def _auto_approve_lcds_drained_late() -> None:
+    """Two queued LCDs written by a tick just before the arm spent Rule 3's 2/s.
+
+    The hold had run from their sends, a second before, so the arm's own LCD
+    came third within a second and was dropped, and the device showed an
+    auto-approved tool name under the flag raised for another request.
+    """
+    harness = _mixed_harness()
+    async with _client(harness) as client:
+        await _startup(harness)
+        await _saturate_global_rate(harness, first_id=1001)
+        harness.clock.advance(0.1)
+        await _auto_approve(harness, client)
+        await _auto_approve(harness, client)
+
+        harness.clock.advance(0.9)
+        await harness.broker.on_event(_tick(t=2_100))
+        harness.clock.advance(0.2)
+        task = asyncio.create_task(_post_approval(client, harness.agent))
+        await _wait_for(lambda: harness.store.pending_count() == 1)
+        await harness.broker.pump()
+
+        harness.clock.advance(LCD_WINDOW_S)
+        await harness.broker.on_event(_tick(t=3_300))
+        await harness.broker.pump()
+        armed = await _wait_armed(harness, client)
+        _assert_armed_display(harness, armed)
+        await _human_deny(harness, str(armed["request_id"]))
+        await task
+
+
+def test_auto_approve_lcd_cannot_land_after_an_arm_made_during_its_send() -> None:
+    _run(_auto_approve_lcd_send_outlives_hold())
+
+
+async def _auto_approve_lcd_send_outlives_hold() -> None:
+    """A send first writes what Rule 3 queued, and each of those awaits an ack.
+
+    The auto-approve LCD waited behind them past its one-second hold, a
+    request armed meanwhile, and then the LCD was written over its display.
+    """
+    transport = _HoldingTransport("ping", active=False)
+    harness = _harness(
+        action="auto_approve",
+        risk_class="high",
+        policies=(
+            _rule(PolicyAction.ESCALATE, pattern="db.drop_*", min_dial=0),
+            _rule(PolicyAction.AUTO_APPROVE, pattern="file.read"),
+        ),
+        transport=transport,
+    )
+    async with _client(harness) as client:
+        await _startup(harness)
+        await _saturate_global_rate(harness, first_id=1001)
+        await harness.supervisor.send(PingCommand(id=1011))
+        harness.clock.advance(1.0)
+        transport.active = True
+        auto_task = asyncio.create_task(
+            _post_approval(client, harness.agent, AUTO_BODY)
+        )
+        await _wait_for(lambda: transport.entered.is_set() or auto_task.done())
+
+        harness.clock.advance(LCD_WINDOW_S + 0.1)
+        esc_task = asyncio.create_task(_post_approval(client, harness.agent))
+        await _wait_for(lambda: harness.broker.armed_id is not None)
+        transport.release.set()
+        auto_body = (await asyncio.wait_for(auto_task, timeout=5)).json()
+        assert (auto_body["verdict"], auto_body["decided_by"]) == (
+            Verdict.APPROVED,
+            DecidedBy.WARDEN_AUTO,
+        )
+        armed = await _wait_armed(harness, client)
+        _assert_armed_display(harness, armed)
+        await _human_deny(harness, str(armed["request_id"]))
+        await esc_task
+
+
 def test_policy_block_denies_without_arming() -> None:
     _run(_policy_block())
 
@@ -1594,6 +1708,87 @@ async def _updated_by_roundtrip() -> None:
         assert saved["updated_by"] == "ui"
         assert saved["min_dial"] == 4
         assert saved["dwell_s"] == 30
+
+
+async def _put_policy(
+    client: AsyncClient,
+    harness: Harness,
+    pattern: str,
+    body: Mapping[str, object],
+) -> Any:
+    return await client.put(
+        f"/policies/{pattern}",
+        json=dict(body),
+        headers=_auth(
+            harness.ui,
+            Origin=UI_ORIGIN,
+            **{"X-CSRF-Token": harness.csrf_secret},
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"min_dial": 32_768},
+        {"min_dial": -32_769},
+        {"dwell_s": 32_768},
+        {"dwell_s": -32_769},
+    ],
+)
+def test_put_policies_refuses_values_a_smallint_column_cannot_hold(
+    fields: dict[str, int],
+) -> None:
+    _run(_put_refuses_out_of_smallint(fields))
+
+
+async def _put_refuses_out_of_smallint(fields: dict[str, int]) -> None:
+    """spec/05 stores `min_dial` and `dwell_s` as smallint.
+
+    Accepted, an out-of-range edit sat in the live table, and a NEVER pressed
+    on that row carried it into the write-through, which Postgres refused:
+    after a restart the tool was back on its old auto_approve row.
+    """
+    harness = _harness(
+        policies=(_rule(PolicyAction.AUTO_APPROVE, pattern="db.drop_table"),)
+    )
+    before = harness.broker.policies_payload()
+    async with _client(harness) as client:
+        await _startup(harness)
+        response = await _put_policy(
+            client,
+            harness,
+            "db.drop_table",
+            {"action": "auto_approve", "min_dial": 10, "relay_gated": False, **fields},
+        )
+    assert response.status_code == 422
+    assert harness.broker.policies_payload() == before
+    assert harness.supervisor.healthy is True
+
+
+def test_put_policies_accepts_the_smallint_bounds() -> None:
+    _run(_put_accepts_smallint_bounds())
+
+
+async def _put_accepts_smallint_bounds() -> None:
+    harness = _harness()
+    async with _client(harness) as client:
+        await _startup(harness)
+        for low, high in ((-32_768, 32_767), (32_767, -32_768)):
+            response = await _put_policy(
+                client,
+                harness,
+                "db.drop_table",
+                {
+                    "action": "escalate",
+                    "min_dial": low,
+                    "relay_gated": True,
+                    "dwell_s": high,
+                },
+            )
+            assert response.status_code == 200
+            saved = response.json()["policies"][0]
+            assert (saved["min_dial"], saved["dwell_s"]) == (low, high)
 
 
 def test_boot_mid_request_is_denied_device_reset() -> None:
@@ -3059,6 +3254,305 @@ async def _never_persists_on_disarm_timeout() -> None:
             Verdict.DENIED,
             DecidedBy.POLICY,
         )
+
+
+async def _keep_link_and_pump(harness: Harness, seconds: float) -> None:
+    harness.clock.advance(seconds)
+    await harness.broker.on_event(_tick(t=int(harness.clock.t * 1000) + 10_000))
+    await harness.broker.pump()
+
+
+def test_a_failed_never_write_is_retried_until_the_store_takes_it() -> None:
+    _run(_failed_never_write_retried())
+
+
+async def _failed_never_write_retried() -> None:
+    """DESIGN §12 Q1: a NEVER the store refused once was lost at the restart.
+
+    Logging the failure left the block in memory only, so the tool went back
+    to its stored row the next time the broker started.
+    """
+    attempts: list[tuple[PolicyRule, str]] = []
+
+    def write(rule: PolicyRule, updated_by: str) -> None:
+        attempts.append((rule, updated_by))
+        if len(attempts) == 1:
+            raise RuntimeError("policies table unavailable")
+
+    harness = _harness(
+        policies=(_rule(PolicyAction.ESCALATE, pattern="db.*"),),
+        on_policy_write=write,
+    )
+    blocked = PolicyRule(
+        tool_pattern="db.drop_table",
+        min_dial=0,
+        action=PolicyAction.BLOCK,
+        relay_gated=False,
+    )
+    async with _client(harness) as client:
+        await _startup(harness)
+        task = asyncio.create_task(_post_approval(client, harness.agent))
+        armed = await _wait_armed(harness, client)
+        await _human_deny(harness, str(armed["request_id"]), which="never")
+        await asyncio.wait_for(task, timeout=5)
+        assert attempts == [(blocked, "system")]
+
+        for _ in range(60):
+            if len(attempts) > 1:
+                break
+            await _keep_link_and_pump(harness, 1.0)
+        assert attempts == [(blocked, "system"), (blocked, "system")]
+        for _ in range(60):
+            await _keep_link_and_pump(harness, 1.0)
+        assert len(attempts) == 2
+
+        retry_body = (await _post_approval(client, harness.agent)).json()
+    assert (retry_body["verdict"], retry_body["decided_by"]) == (
+        Verdict.DENIED,
+        DecidedBy.POLICY,
+    )
+    assert harness.supervisor.healthy is True
+
+
+def test_never_records_the_verdict_before_the_write_through_runs() -> None:
+    _run(_never_verdict_before_write())
+
+
+async def _never_verdict_before_write() -> None:
+    """The store is the slowest step and may fail; the press must not wait on it.
+
+    The write-through ran before the human's verdict was applied, so a store
+    that raised or hung held the pressed request's caller with it.
+    """
+    seen: list[tuple[object, object, bool]] = []
+    holder: list[Harness] = []
+    pressed: list[str] = []
+
+    def write(rule: PolicyRule, updated_by: str) -> None:
+        row = holder[0].store.get(pressed[0])
+        assert row is not None
+        seen.append((row.verdict, row.decided_by, row.event.is_set()))
+
+    harness = _harness(
+        policies=(_rule(PolicyAction.ESCALATE, pattern="db.*"),),
+        on_policy_write=write,
+    )
+    holder.append(harness)
+    async with _client(harness) as client:
+        await _startup(harness)
+        task = asyncio.create_task(_post_approval(client, harness.agent))
+        armed = await _wait_armed(harness, client)
+        pressed.append(str(armed["request_id"]))
+        await _human_deny(harness, pressed[0], which="never")
+        await asyncio.wait_for(task, timeout=5)
+    assert seen == [(Verdict.DENIED, DecidedBy.HUMAN, True)]
+
+
+def test_a_queued_duplicate_of_a_never_pressed_tool_never_arms() -> None:
+    _run(_queued_duplicate_refused_by_never())
+
+
+async def _queued_duplicate_refused_by_never() -> None:
+    """T4: a retry already queued behind the pressed request still armed.
+
+    After the dead time it reached the device, and an APPROVE press on it
+    approved the very tool the human had just said NEVER to.
+    """
+    harness = _harness(
+        action="auto_approve",
+        policies=(_rule(PolicyAction.AUTO_APPROVE, pattern="db.*", min_dial=0),),
+        strict_audit=True,
+    )
+    other_body = {**AGENT_BODY, "tool_name": "file.write"}
+    async with _client(harness) as client:
+        await _startup(harness)
+        first_task = asyncio.create_task(_post_approval(client, harness.agent))
+        first = await _wait_armed(harness, client)
+        dup_task = asyncio.create_task(_post_approval(client, harness.agent))
+        other_task = asyncio.create_task(
+            _post_approval(client, harness.agent, other_body)
+        )
+        await _wait_for(lambda: harness.store.pending_count() == 3)
+        before = len(harness.transport.writes)
+
+        await _human_deny(harness, str(first["request_id"]), which="never")
+        first_body = (await asyncio.wait_for(first_task, timeout=5)).json()
+        assert (first_body["verdict"], first_body["decided_by"]) == (
+            Verdict.DENIED,
+            DecidedBy.HUMAN,
+        )
+        dup_body = (await asyncio.wait_for(dup_task, timeout=5)).json()
+        assert (dup_body["verdict"], dup_body["decided_by"], dup_body["approved"]) == (
+            Verdict.DENIED,
+            DecidedBy.POLICY,
+            False,
+        )
+        dup_events = [
+            (event, payload)
+            for event, request_id, payload in harness.audits
+            if request_id == dup_body["request_id"]
+        ]
+        assert dup_events[-2:] == [
+            (
+                AuditEvent.POLICY_OVERRIDE,
+                {"from": PolicyAction.ESCALATE.value, "to": PolicyAction.BLOCK.value},
+            ),
+            (
+                AuditEvent.RESOLVED,
+                {
+                    "verdict": Verdict.DENIED,
+                    "decided_by": DecidedBy.POLICY,
+                    "reason": "blocked by policy",
+                },
+            ),
+        ]
+
+        await _release_buttons(harness)
+        other = await _wait_armed(harness, client)
+        assert other["tool_name"] == "file.write"
+        await _human_approve(harness, str(dup_body["request_id"]))
+        assert harness.broker.armed_id == other["request_id"]
+        assert not [
+            frame
+            for frame in _frames(harness.transport)[before:]
+            if frame.get("req") == dup_body["request_id"]
+        ]
+        await _human_approve(harness, str(other["request_id"]))
+        other_out = (await asyncio.wait_for(other_task, timeout=5)).json()
+    assert (other_out["verdict"], other_out["decided_by"]) == (
+        Verdict.APPROVED,
+        DecidedBy.HUMAN,
+    )
+    assert _relay_close_frames(harness) == []
+
+
+def test_a_queued_duplicate_is_still_refused_when_its_refusal_cannot_be_audited() -> (
+    None
+):
+    _run(_queued_duplicate_refused_without_audit())
+
+
+async def _queued_duplicate_refused_without_audit() -> None:
+    """F8: no audit means no approval, and a refusal still releases its caller.
+
+    The refusal runs inside the NEVER press, which must still finish: the
+    pressed request denied by the human, the block stored, the link up.
+    """
+    failing = {"override": False}
+
+    def hook(name: str) -> None:
+        if failing["override"] and name == AuditEvent.POLICY_OVERRIDE:
+            raise RuntimeError("audit store unavailable")
+
+    written: list[tuple[PolicyRule, str]] = []
+    harness = _harness(
+        policies=(_rule(PolicyAction.ESCALATE, pattern="db.*"),),
+        on_audit_hook=hook,
+        on_policy_write=lambda rule, updated_by: written.append((rule, updated_by)),
+    )
+    async with _client(harness) as client:
+        await _startup(harness)
+        first_task = asyncio.create_task(_post_approval(client, harness.agent))
+        first = await _wait_armed(harness, client)
+        dup_task = asyncio.create_task(_post_approval(client, harness.agent))
+        await _wait_for(lambda: harness.store.pending_count() == 2)
+
+        failing["override"] = True
+        await _human_deny(harness, str(first["request_id"]), which="never")
+        first_body = (await asyncio.wait_for(first_task, timeout=5)).json()
+        dup_body = (await asyncio.wait_for(dup_task, timeout=5)).json()
+    assert (first_body["verdict"], first_body["decided_by"]) == (
+        Verdict.DENIED,
+        DecidedBy.HUMAN,
+    )
+    assert (dup_body["verdict"], dup_body["decided_by"], dup_body["approved"]) == (
+        Verdict.DENIED,
+        DecidedBy.POLICY,
+        False,
+    )
+    assert [rule.action for rule, _ in written] == [PolicyAction.BLOCK]
+    assert harness.store.pending_count() == 0
+    assert harness.supervisor.healthy is True
+
+
+def test_a_queued_request_is_refused_when_a_policy_edit_blocks_its_tool() -> None:
+    _run(_queued_request_refused_by_put())
+
+
+async def _queued_request_refused_by_put() -> None:
+    harness = _harness(policies=(_rule(PolicyAction.ESCALATE, pattern="db.*"),))
+    first_body = {**AGENT_BODY, "tool_name": "file.write"}
+    async with _client(harness) as client:
+        await _startup(harness)
+        first_task = asyncio.create_task(
+            _post_approval(client, harness.agent, first_body)
+        )
+        first = await _wait_armed(harness, client)
+        queued_task = asyncio.create_task(_post_approval(client, harness.agent))
+        await _wait_for(lambda: harness.store.pending_count() == 2)
+
+        put = await _put_policy(
+            client,
+            harness,
+            "db.*",
+            {"action": "block", "min_dial": 10, "relay_gated": False},
+        )
+        assert put.status_code == 200
+        queued_body = (await asyncio.wait_for(queued_task, timeout=5)).json()
+        assert (queued_body["verdict"], queued_body["decided_by"]) == (
+            Verdict.DENIED,
+            DecidedBy.POLICY,
+        )
+        assert harness.broker.armed_id == first["request_id"]
+        await _human_deny(harness, str(first["request_id"]))
+        await asyncio.wait_for(first_task, timeout=5)
+
+
+def test_a_never_press_that_failed_to_record_cannot_make_a_later_deny_never() -> None:
+    _run(_failed_never_then_plain_deny())
+
+
+async def _failed_never_then_plain_deny() -> None:
+    """A NEVER press whose verdict was never recorded stayed marked never.
+
+    The next press on that request, a plain DENY, then blocked the tool as
+    though it had been NEVER.
+    """
+    failing = {"resolved": False}
+
+    def hook(name: str) -> None:
+        if failing["resolved"] and name == AuditEvent.RESOLVED:
+            raise RuntimeError("audit store unavailable")
+
+    harness = _harness(
+        policies=(_rule(PolicyAction.ESCALATE, pattern="db.*"),),
+        on_audit_hook=hook,
+    )
+    async with _client(harness) as client:
+        await _startup(harness)
+        first_task = asyncio.create_task(_post_approval(client, harness.agent))
+        armed = await _wait_armed(harness, client)
+        failing["resolved"] = True
+        with pytest.raises(RuntimeError, match="audit store unavailable"):
+            await _human_deny(harness, str(armed["request_id"]), which="never")
+        failing["resolved"] = False
+        await _human_deny(harness, str(armed["request_id"]))
+        first_body = (await asyncio.wait_for(first_task, timeout=5)).json()
+        assert (first_body["verdict"], first_body["decided_by"]) == (
+            Verdict.DENIED,
+            DecidedBy.HUMAN,
+        )
+        assert [
+            row["action"] for row in harness.broker.policies_payload()["policies"]
+        ] == [PolicyAction.ESCALATE]
+
+        await _release_buttons(harness)
+        second_task = asyncio.create_task(_post_approval(client, harness.agent))
+        second = await _wait_armed(harness, client)
+        assert second["tool_name"] == "db.drop_table"
+        await _human_deny(harness, str(second["request_id"]))
+        second_body = (await asyncio.wait_for(second_task, timeout=5)).json()
+    assert second_body["decided_by"] == DecidedBy.HUMAN
 
 
 _NEVER_PATTERNS = (
