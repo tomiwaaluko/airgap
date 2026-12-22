@@ -3,28 +3,31 @@
 **Status:** proposed. Awaiting the owner's accept or reject on each item.
 **Base:** `260719d` on `orch/safety-remediation-13`.
 **Protocol:** `PLAN.md` §10. Nothing in `docs/spec/`, `docs/DESIGN.md` or
-`docs/PLAN.md` was edited. Each diff below applies cleanly to the frozen text
-at the base commit (`git apply --check --cached` passes for every one) and is
-for a human to apply, with the version bump and sibling sweep listed beside it.
-Where two accepted items touch the same file, merge their version banners into
-one bump. `YYYY-MM-DD` is the date of the human edit.
+`docs/PLAN.md` was edited. Each diff below applies cleanly on its own to the
+frozen text at the base commit, which this branch leaves unchanged
+(`git apply --check --cached` passes for every one), and is for a human to
+apply, with the version bump and sibling sweep listed beside it. Where two
+accepted items touch the same file, merge their version banners into one
+bump. `YYYY-MM-DD` is the date of the human edit. Code line numbers marked
+*at the base* are at `260719d`; every other one is at this branch's head.
 
 The code in the same PR implements only what the frozen contracts already
 allow, and loosens no safety behaviour: fail-closed, the consent boundary and
-the 30 s press age are untouched, and nothing in the owed-ack or ping-vouching
-logic of `supervisor.py` was changed.
+the 30 s press age are untouched. `supervisor.py` gains one read-only query,
+`can_write_now` (I-9); nothing in its owed-ack or ping-vouching logic was
+changed.
 
 ## Decisions at a glance
 
 | ID | Recommendation, in plain language | Needs a human edit to | Code in this PR |
 |---|---|---|---|
-| E-1 | Keep what the code does: record the human's approval, release the agent, then close the relay. Fix the one table in spec/02 that lists the close first. | spec/02, spec/03, DESIGN D8b | A test that pins the current order |
-| E-2 | Add one audit event, `policy_changed`, written before any policy edit takes effect. Store dashboard edits in the database only together with that audit row. | spec/05, spec/03 | None. The event name must exist in spec/05 before `vocab.py` can carry it |
+| E-1 | Keep what the code does: record the human's approval, release the agent, then close the relay. Fix the table in spec/02 that lists the close first, and the sentence under it that numbers the verdict's step. | spec/02, spec/03, DESIGN D8b | A test that pins the current order |
+| E-2 | Add one audit event, `policy_changed`, written before any policy edit takes effect. Store dashboard edits in the database only together with that audit row. | spec/05, spec/03 | Only the `smallint` bound on edits. The event name must exist in spec/05 before `vocab.py` can carry it |
 | E-3 | When several policy rows match a tool, the strictest decides, so a block, NEVER included, always wins. The full rule needs one decision from you on the relay (below). | spec/05 | The "a matching block always wins" half, and NEVER rows that escape non-self-matching metacharacters (`x[y]`) |
 | E-4 | A device reset is a denial: verdict `denied`, reason `device_reset`, decided by `system`. Reword the two sentences that say otherwise. | spec/00, spec/03, AGENTS.md | None. The code already does this |
-| I-9 | An auto-approval never changes the LCD while any request is waiting for a human, and arming waits one second after an auto-approval's LCD write. | DESIGN §9 (clarification) | Yes |
+| I-9 | An auto-approval never changes the LCD while any request is waiting for a human, arming waits one second after an auto-approval's LCD write, and an LCD that Rule 3 would queue is not sent. | DESIGN §9 (clarification) | Yes |
 | L-1 | Keep the request size and depth bounds as they are and write them into spec/03. Every refusal reaches the agent as a `DENIED:` text, never as an error. | spec/03 | The MCP refusal mapping |
-| L-2 | NEVER survives a restart, as DESIGN §12 Q1 already decided. | spec/05 (one paragraph) | Yes, write-through to `policies` |
+| L-2 | NEVER survives a restart, as DESIGN §12 Q1 already decided. | spec/05 (one paragraph) | Yes: write-through to `policies`, retried until stored, changing only the action of a stored row; queued requests for the tool are refused |
 | L-3 | Keep 6/min per tool per actor, and add an overall ceiling and a cap on pending requests, so changing the actor string no longer gets around the limit. | spec/03, DESIGN T4 and NF12 | None. These are new contract values |
 | L-4 | Keep counting ticks that have arrived; today's behaviour fails closed. Document the stuck-drain case now, and add a long stuck-drain trigger only once L-3's ceiling exists. | DESIGN §8 now, spec/02 Rule 5 later | None |
 
@@ -38,7 +41,8 @@ logic of `supervisor.py` was changed.
   resolves the request in-process and writes the audit row, *then* sends
   `relay(closed=True)` if the request is relay-gated.
 - `docs/spec/02-supervisor.md:117-118`, Rule 4b table: step 1 sends the close,
-  step 2 returns `approved` to the caller.
+  step 2 returns `approved` to the caller. `:126`, under the table, says "the
+  verdict happens at step 2".
 - Everything else sides with Rule 4a: the test list (`02-supervisor.md:221`,
   audit row before the close), the audit order in
   `docs/spec/05-data-model.md:57` (`resolved` before `relay_closed`),
@@ -82,25 +86,29 @@ pins the order at the broker level: at the moment the close frame is written,
 the caller's row already reads `approved` and its release event is set, and
 `resolved` comes before the close, which comes before `relay_closed`.
 
-**Proposed diff.** Sibling sweep: spec/03 refers to "Rule 4b step 2", and
-DESIGN D8b numbers its step the same way. Tickets whose criteria go stale:
-AIR-17 (the Rule 4b ordering test), AIR-9 (release at the verdict).
+**Proposed diff.** Sibling sweep: spec/02's own sentence under the table
+(`:126`), spec/03 (`:51`, "Rule 4b step 2") and DESIGN D8b (`:367`) all number
+the release step against the table, and all three move in the diff below.
+Tickets whose criteria go stale: AIR-17 (the Rule 4b ordering test;
+`tickets.yaml:740` lists the close before the release), AIR-9 (release at the
+verdict).
 
 ````diff
 --- a/docs/spec/02-supervisor.md
 +++ b/docs/spec/02-supervisor.md
-@@ -1,4 +1,9 @@
+@@ -1,4 +1,10 @@
 -# Supervisor — FROZEN CONTRACT v1.1
 +# Supervisor — FROZEN CONTRACT v1.2
 +
 +> **v1.2 (YYYY-MM-DD), held question E-1.** Rule 4b's table listed the
 +> close before the caller's release, against Rule 4a, the test list,
 +> `spec/05`'s audit order and `DESIGN.md` 7.1b, which all resolve and
-+> release first. The table now matches them. No behaviour changed.
++> release first. The table, and the step the sentence below it names for
++> the verdict, now match them. No behaviour changed.
  
  > **v1.1 (2026-08-23), plan review C1.** The test obligations at the foot of this
  > document still described v1.1-of-`DESIGN.md` behaviour that Rules 4b and 4c
-@@ -114,8 +119,8 @@
+@@ -114,8 +120,8 @@
  
  | Step | Action |
  |---|---|
@@ -111,6 +119,17 @@ AIR-17 (the Rule 4b ordering test), AIR-9 (release at the verdict).
  | 3 | Start renewing with `relay_renew` every **3000 ms** |
  | 4 | Start the **dwell timer**: `policies.dwell_s`, default **60 s** |
  | 5 | On dwell expiry, send `relay(closed=False)` and stop renewing |
+@@ -123,8 +129,8 @@
+ | 7 | Observe `btns == 0` in a tick, then wait the 2 s dead time, then the next queued request may arm |
+ 
+ Renewal **stops** on any of: dwell expiry, explicit open, safe state, or disarm.
+-It does **not** stop on verdict — the verdict happens at step 2, well before the
+-contact reopens. That was the v1.1 contradiction.
++It does **not** stop on verdict — Rule 4a records the verdict and step 1 returns
++it, well before the contact reopens. That was the v1.1 contradiction.
+ 
+ The dwell is the actuation window: "you have 60 seconds to run the pump." There
+ is no completion signal from the actor, deliberately — `DESIGN.md` D10 keeps the
 --- a/docs/spec/03-broker-api.md
 +++ b/docs/spec/03-broker-api.md
 @@ -48,7 +48,7 @@
@@ -181,11 +200,16 @@ table unchanged) if either write fails, matching F8 ("no audit means no
 approval"). Do not store dashboard edits before the audit event exists:
 storing them earlier would make an unaudited widening survive restarts.
 
-**Implemented here.** Nothing. `AuditEvent` cannot gain a value that spec/05
-does not list. After the edit: add `POLICY_CHANGED` to `vocab.py`, audit in
-`upsert_policy` and `_block_tool`, pass `on_policy_write` (added by L-2 below)
-from the PUT path, and bound `PolicyUpdate.min_dial` and `dwell_s` to
-`smallint` so an out-of-range edit is a `422` rather than a database error.
+**Implemented here.** Only the bound: `PolicyUpdate.min_dial` and `dwell_s`
+are limited to `smallint` (`broker.py:269`), so an out-of-range edit is a
+`422` and never reaches the live table. It could not wait for this item: an
+unbounded value in the live table broke L-2's NEVER write-through (see
+there). The audit event is not implemented: `AuditEvent` cannot gain a value
+that spec/05 does not list. After the edit: add `POLICY_CHANGED` to
+`vocab.py`, audit in `upsert_policy` and `_block_tool`, and store `PUT` edits
+with a writer that replaces the whole row. L-2's `policy_writer` deliberately
+changes only `action` on a row the table already holds, so it must not be
+reused for `PUT` as it is.
 
 **Proposed diff.** Sibling sweep: `vocab.py` and `tests/test_spec_lint.py`
 (same commit as the code), DESIGN N-T8 and R7 (already correct), AIR-13
@@ -316,15 +340,16 @@ The diff below writes the recommended answer.
 **Implemented here (option 2 only, because it needs no spec text and only
 narrows).**
 
-- `airgap.policy.governing_rule` (`src/airgap/policy.py:46`): a matching
+- `airgap.policy.governing_rule` (`src/airgap/policy.py:49`): a matching
   `block` row governs wherever it sits; otherwise the first match. The broker
-  (`Broker._current_rule`, `broker.py:818`), the Warden (`_find_rule`,
+  (`Broker._current_rule`, `broker.py:860`), the Warden (`_find_rule`,
   `warden.py:314`) and the demo loader use it, so the Warden's snapshot and
   the broker's re-resolution agree.
 - `airgap.policy.literal_pattern` (`policy.py:33`): a NEVER row's pattern
   matches the pressed name. A name that already matches itself, such as a
   literal `db.drop_*`, is kept as written, so the in-place edit of that row
-  still happens.
+  still happens; it then also blocks the other names it matches, which only
+  narrows. An escaped name matches the pressed name alone.
 - Tests: `tests/test_policy.py:289-403`, including Hypothesis properties that
   `governing_rule` is never more permissive than first match, and that any
   matching block blocks for every row order, Warden verdict and dial.
@@ -355,7 +380,7 @@ Tickets to reopen: AIR-11 (resolver), AIR-12 (Warden `check_policy`), AIR-9
  
  Postgres. SQLAlchemy 2.x declarative models in `src/airgap/models.py`, Alembic
  migrations in `migrations/`. SQLite is acceptable for local tests only; nothing
-@@ -100,6 +105,20 @@
+@@ -100,6 +105,21 @@
  tools must not be given `auto_approve`; this is a convention in v1, not an
  enforced constraint, and is tracked as `DESIGN.md` §12 R8.
  
@@ -371,7 +396,8 @@ Tickets to reopen: AIR-11 (resolver), AIR-12 (Warden `check_policy`), AIR-9
 +tool name: a name that fails to match itself as a glob (`x[y]`) is written
 +with each `*`, `?` or `[` as a one-character set (`x[[]y]`), so it matches
 +only that tool, while a name that already matches itself (such as `db.drop_*`)
-+is written as it is so an existing matching row edits in place.
++is written as it is, so an existing matching row edits in place; such a row
++may also match other tools, which only blocks more.
 +
  Policy rows are evaluated **after** the Warden and can only narrow its proposal.
  The resolution table:
@@ -506,8 +532,9 @@ LCD dropped, leaving B's name on screen under A's flag.
 **Options.**
 
 1. Skip the auto-approve LCD while any request is armed, queued or still in
-   triage, and hold arming one LCD window (1 s) after any auto-approve LCD
-   write. This stays inside DESIGN §9 and spec/02 Rule 3.
+   triage, or while spec/02 Rule 3 would queue the frame rather than write it,
+   and hold arming one LCD window (1 s) after any auto-approve LCD write. This
+   stays inside DESIGN §9 and spec/02 Rule 3.
 2. Show it briefly, then restore the armed display. A press during the window
    still binds to a request the screen does not describe.
 3. Never write an auto-approve LCD. This drops a row of DESIGN §9.
@@ -517,14 +544,26 @@ than the one a press would approve. The 1 s hold can delay an arm, and so
 NF1's 500 ms target, only when an auto-approval wrote the LCD while nothing
 else was pending.
 
-**Implemented here.** `Broker._show_auto_approved` (`broker.py:545`),
-`LCD_WINDOW_S = 1.0` (`broker.py:69`). Tests in `tests/test_broker.py`:
+**Implemented here.** `Broker._show_auto_approved` (`broker.py:569`),
+`LCD_WINDOW_S = 1.0` (`broker.py:69`), and `Supervisor.can_write_now`
+(`supervisor.py:189`), a read-only query the LCD is sent only under. A frame
+Rule 3 queues is written on some later send or tick, after whatever ran in
+between, so a hold timed from the send did not cover it: a queued LCD could
+be written once a request had armed, the arm's own LCD could then be the
+third in a second and be dropped, and a send that first wrote the queue
+could outlast the hold. Sent only when it is written at once, the frame
+reaches the port before anything else runs. Tests in `tests/test_broker.py`:
 `test_auto_approve_never_repaints_the_lcd_of_an_armed_request`,
 `..._while_a_request_is_queued`, and
 `test_auto_approve_lcd_writes_cannot_crowd_out_the_next_arm_display`. Each
 fails against the base code. The crowding test also fails with the guard
-alone, without the hold. `test_auto_approve_sends_no_led_flag_tone_relay_or_arm`
-still shows the LCD on an idle device. One accepted remainder: during a
+alone, without the hold.
+`test_auto_approve_lcd_over_the_global_rate_is_skipped_not_written_later`,
+`test_auto_approve_lcds_drained_late_cannot_crowd_out_the_arm_display` and
+`test_auto_approve_lcd_cannot_land_after_an_arm_made_during_its_send` cover
+the queue; each fails with the guard and the hold alone.
+`test_auto_approve_sends_no_led_flag_tone_relay_or_arm` still shows the LCD
+on an idle device. One accepted remainder: during a
 relay-gated dwell, after the human has approved, an auto-approval may repaint
 the LCD. No press can bind then, because the approve is consumed and the
 request already resolved.
@@ -540,11 +579,11 @@ contract-consistent).**
  |---|---|---|---|---|
  | Idle, no pending request | off | down | — | `AIRGAP READY` / dial level |
 -| **Auto-approved** | **off — unchanged** | down | — | action, briefly |
-+| **Auto-approved** | **off — unchanged** | unchanged | — | action, briefly, and only while no request is armed, queued or in triage; otherwise nothing |
++| **Auto-approved** | **off — unchanged** | unchanged | — | action, briefly, and only while no request is armed, queued or in triage and the frame can be written at once; otherwise nothing |
  | Pending, low risk | amber | up | `alert` ×1 | action / blast radius |
  | Pending, high risk | red | up | `alert` ×3 | short code + `SEE READER` |
  | Approved by human | green, 2 s | down | `ok` ×2 | `APPROVED` |
-@@ -623,6 +623,11 @@
+@@ -623,6 +623,13 @@
    principle exists to prevent.
  - **Auto-approvals are visually silent.** LCD only. If the device lights up for
    things nobody needs to see, the signal that matters gets discounted.
@@ -552,7 +591,9 @@ contract-consistent).**
 +  flag up for request A, an LCD naming auto-approved B binds a press to A while
 +  the screen describes B. And because `spec/02` Rule 3 drops a third LCD frame
 +  within a second, arming waits one second after an auto-approval's LCD write,
-+  so the armed request's own display is never the frame dropped.
++  so the armed request's own display is never the frame dropped. An
++  auto-approval's LCD that Rule 3 would queue is not sent at all: written
++  later, it could land on a request armed in the meantime.
  - **The device alerts once per request; it never nags.** A pattern may contain
    several beeps (`alert` ×3 is one alert), but the device does not re-alert on a
    timer. A device that keeps beeping gets muted, and a muted safety device is
@@ -568,10 +609,10 @@ verbatim in `jsonb`. No size or depth bound is stated.
 
 **What the code does.** `MAX_TOOL_ARGS_DEPTH = 32`, `MAX_RECORD_BYTES = 64 KiB`,
 `MAX_BODY_BYTES = 256 KiB` (`broker.py:71-73`), enforced by `ApprovalIn`
-(`:210-255`) and the `_BodyLimit` middleware (`:1119-1163`). Commits
+(`:213-257`) and the `_BodyLimit` middleware (`:1225-1268`). Commits
 `d08b065`, `9671d26` and `c43ad14` record why: each bound sits below a reader
 that otherwise faulted, and a fault was a Rule 5 trip that released every
-pending request as `link_lost`. Separately, `mcp_server.py:155` called
+pending request as `link_lost`. Separately, at the base `mcp_server.py:155` called
 `raise_for_status()`, so a `413` or a `429` reached the agent as a tool
 *error* rather than spec/03's single `DENIED:` text block.
 
@@ -587,12 +628,15 @@ Configurable bounds tempt someone to raise one above a reader.
 **Recommendation: ratify the current values and the `DENIED:` rule.**
 
 **Implemented here.** `_REFUSALS` and the non-success mapping in
-`src/airgap/mcp_server.py:32,162`: `413` becomes `DENIED: invalid request: too
+`src/airgap/mcp_server.py:32,163`: `413` becomes `DENIED: invalid request: too
 large to record`, `429` becomes `DENIED: rate limited`, and anything else
-becomes `DENIED: broker refused the request (HTTP n)`. Tests in
-`tests/test_mcp_server.py` (`test_rate_limited_call_...`,
-`test_oversized_call_...`, `test_any_other_broker_refusal_...`) fail against
-the base code. This is consistent with spec/03 as written ("Returns a single
+becomes `DENIED: broker refused the request (HTTP n)`. A success status whose
+body is not a JSON verdict, such as a `204`, becomes `DENIED: (no reason
+given)`; parsing it raised. Tests in `tests/test_mcp_server.py`
+(`test_rate_limited_call_...`, `test_oversized_call_...`,
+`test_any_other_broker_refusal_...`,
+`test_a_success_status_without_a_json_verdict_...`) fail against the base
+code. This is consistent with spec/03 as written ("Returns a single
 text block"), so it needed no edit.
 
 ````diff
@@ -608,7 +652,7 @@ text block"), so it needed no edit.
  
  > **v1.1 (2026-08-23), plan review I3.** Added the `ui_ro` scope. The terminal
  > reader would otherwise have held a token that can rewrite the policy table.
-@@ -98,6 +102,14 @@
+@@ -98,6 +102,15 @@
  - `POST /request_approval` requires `Content-Type: application/json` and rejects
    any request carrying an `Origin` header — no legitimate agent sends one, and it
    closes the simple-cross-origin path.
@@ -616,20 +660,22 @@ text block"), so it needed no edit.
 +  it is parsed. A request whose `actor`, `tool_name`, `tool_args` and
 +  `justification` exceed **64 KiB** in `spec/05` canonical JSON, whose
 +  `tool_args` nest objects or arrays deeper than **32** (the top-level object
-+  is depth 1), or that carries a non-finite number or a C0 control character
-+  in any string, is refused with `422`. A refused request is never created,
-+  audited or armed, and touches no other request. The bounds sit below every
-+  reader of `tool_args`, so nothing accepted can fault the broker later.
++  is depth 1), or that carries a non-finite number, or a C0 control character
++  or text that is not valid Unicode in any string, is refused with `422`. A
++  refused request is never created, audited or armed, and touches no other
++  request. The bounds sit below every reader of `tool_args`, so nothing
++  accepted can fault the broker later.
  - The dashboard is a browser and **does** send `Origin`, so `ui`-scope routes
    check it against an allowlist instead of rejecting it, and `PUT /policies`
    additionally requires a double-submit CSRF token. v1.1's blanket `Origin`
-@@ -138,6 +150,9 @@
+@@ -138,6 +151,10 @@
  ```
  
  Returns a single text block: `"APPROVED: <reason>"` or `"DENIED: <reason>"`.
 +Every refusal by the broker -- invalid or oversized arguments, the rate limit,
 +or any other non-success status -- is returned as `DENIED: <reason>`, never as
-+a tool error, which an actor would read as transient and retry.
++a tool error, which an actor would read as transient and retry. So is a
++success status whose body is not a JSON verdict.
  
  The description matters more than usual — it is the only thing telling the actor
  agent to call this *before* acting rather than after. Do not shorten it.
@@ -656,19 +702,40 @@ loop that Rule 5 invites all quietly revive every class a human rejected.
 **Implemented here (consistent with Q1 and the spec/05 table as written).**
 
 - `Broker(..., on_policy_write=...)` and `create_app(..., on_policy_write=...)`
-  (`broker.py:291,1255`). `_block_tool` (`broker.py:851`) applies the block in
-  memory first, then calls the hook. A failing write is logged and the block
-  holds until restart; nothing the store does can delay or undo it.
-- `scripts/run_broker.py:132` `policy_writer(factory)`: one transaction per
-  row, `session.merge(Policy(...))`, `updated_by="system"`. Wired at
-  `run_broker.py:278`.
+  (`broker.py:300,1361`). `_block_tool` (`broker.py:935`) applies the block in
+  memory. `_apply_supervisor_resolve` (`broker.py:753`) then applies the
+  human's verdict, refuses every queued request the block now covers
+  (`_resolve_blocked_queue`, `broker.py:897`), and only then stores the block
+  (`_persist_block`, `broker.py:966`), so a slow or failing store never holds
+  the pressed request's caller. A write the store refuses is logged and
+  retried from `pump` every `POLICY_WRITE_RETRY_S` (5 s) until it is taken
+  (`_write_blocks_through`, `broker.py:972`); the block holds in memory
+  meanwhile, and nothing the store does can delay or undo it.
+- `scripts/run_broker.py:133` `policy_writer(factory)`: one
+  `INSERT ... ON CONFLICT (tool_pattern) DO UPDATE` per row, `updated_by =
+  "system"`. A missing row is inserted whole; a stored row changes only
+  `action`, `updated_at` and `updated_by`, because the broker's copy of its
+  other columns was read at startup and may be stale. Wired at
+  `run_broker.py:292`.
+- `scripts/seed_demo.py` `seed_policies` inserts only rows the table lacks
+  (`ON CONFLICT DO NOTHING`), so a re-run cannot put a NEVER back to
+  `escalate`.
 - Tests: `tests/test_broker.py::test_never_is_written_through_once_it_already_blocks`
-  (new row, and an in-place edit that keeps `relay_gated` and `min_dial`), and
-  `::test_a_failed_never_write_still_blocks_the_tool_until_restart`.
+  (new row, and an in-place edit that keeps `relay_gated` and `min_dial`),
+  `::test_a_failed_never_write_still_blocks_the_tool_until_restart` (the
+  block holds while the store refuses it),
+  `::test_a_failed_never_write_is_retried_until_the_store_takes_it`,
+  `::test_never_records_the_verdict_before_the_write_through_runs`,
+  `::test_a_queued_duplicate_of_a_never_pressed_tool_never_arms`,
+  `::test_a_queued_duplicate_is_still_refused_when_its_refusal_cannot_be_audited`
+  and `::test_a_never_press_that_failed_to_record_cannot_make_a_later_deny_never`.
+  Against real Postgres:
   `tests/test_seed_demo.py::test_a_written_never_block_survives_a_restart_behind_a_broader_row`
-  is a real-Postgres round trip, reloaded in both orders.
+  (reloaded in both orders), `::test_rerunning_the_seed_keeps_a_persisted_never_block`,
+  `::test_never_from_a_broker_with_a_stale_table_keeps_the_stored_settings`
+  and `::test_an_out_of_range_edit_cannot_stop_never_surviving_a_restart`.
   `::test_live_broker_wires_the_policy_write_through` checks the production
-  wiring.
+  wiring and the `ON CONFLICT` clause.
 - Deliberately not done: storing dashboard `PUT` edits. That waits for E-2's
   audit event, as explained there.
 
@@ -684,14 +751,17 @@ loop that Rule 5 invites all quietly revive every class a human rejected.
  
  Postgres. SQLAlchemy 2.x declarative models in `src/airgap/models.py`, Alembic
  migrations in `migrations/`. SQLite is acceptable for local tests only; nothing
-@@ -100,6 +103,11 @@
+@@ -100,6 +103,14 @@
  tools must not be given `auto_approve`; this is a convention in v1, not an
  enforced constraint, and is tracked as `DESIGN.md` §12 R8.
  
 +A NEVER press upserts its `block` row into this table with
 +`updated_by = 'system'`, so it survives a broker restart (`DESIGN.md` §12
-+Q1). The block takes effect in the running broker first; a failed write is
-+logged and the block holds until the next restart.
++Q1). On a row the table already holds it changes only `action`,
++`updated_at` and `updated_by`, because the broker's copy of the other
++columns may be stale. The block takes effect in the running broker first; a
++failed write is logged and retried until it is stored. Nothing that seeds
++this table rewrites a row it already holds.
 +
  Policy rows are evaluated **after** the Warden and can only narrow its proposal.
  The resolution table:
@@ -708,10 +778,10 @@ loop that Rule 5 invites all quietly revive every class a human rejected.
 specified anywhere and not implemented.
 
 **What the code does.** `Broker._rate_limited` and `_note_rate`
-(`broker.py:763-774`) key on `(tool_name, actor)`. `actor` is a field of the
-request body (`ApprovalIn.actor`, `broker.py:216`), chosen by the caller. The
+(`broker.py:840-846`) key on `(tool_name, actor)`. `actor` is a field of the
+request body (`ApprovalIn.actor`, `broker.py:220`), chosen by the caller. The
 MCP server mints a random `mcp/<8 hex>` actor per process
-(`mcp_server.py:65`).
+(`mcp_server.py:69`).
 
 **What that lets an `agent` token holder do.** Anyone who can read the MCP
 server's environment, which DESIGN treats as reachable by a co-resident
@@ -803,9 +873,9 @@ a stalled host is not one of them.
 
 **What the code does.** Since `3cf70d2` (F-1), the watchdog counts ticks that
 have *arrived* at the transport (`Supervisor.check_watchdog` and
-`_note_arrived_ticks`, `supervisor.py:302-349`; `SerialTransport.poll_ticks`,
+`_note_arrived_ticks`, `supervisor.py:317-364`; `SerialTransport.poll_ticks`,
 `transport.py:184-192`). It no longer counts ticks the wire drain has handled
-(`serve_link`, `supervisor.py:292-300`).
+(`serve_link`, `supervisor.py:307-315`).
 
 **The trade-off.**
 
@@ -890,9 +960,26 @@ spec/02 Rule 5, only after L-3 is accepted:
 - **Dashboard edits are not stored** and disappear on restart. That includes
   a dashboard block, which makes it a fail-open. Deferred to E-2 so that no
   widening edit becomes durable before it is audited.
-- **`PolicyUpdate.min_dial` and `dwell_s` are unbounded integers** against
-  `smallint` columns. This is harmless while edits stay in memory and matters
-  once E-2 stores them.
+- **`PolicyUpdate.min_dial` and `dwell_s` were unbounded integers** against
+  `smallint` columns. That was not harmless while edits stayed in memory: a
+  NEVER pressed on an edited row carried the value into the write-through,
+  Postgres refused it, and after a restart the tool was back on its stored
+  row, `auto_approve` included. Now refused with `422` (E-2, L-2).
+- **A request queued before a NEVER still armed** after the dead time, and an
+  APPROVE press on it approved the refused tool. A NEVER, and an edit to
+  `block`, now refuse every queued request the block covers, as `denied` by
+  `policy` with `policy_override` (`escalate` to `block`) audited first, and
+  the queue is checked again before each arm. A request still in triage was
+  already re-resolved against the current table.
+- **Re-running `scripts/seed_demo.py` reverted a stored NEVER** by merging its
+  rows over the table. It now inserts only missing rows (L-2).
+- **A NEVER press whose `resolved` row failed to record stayed marked
+  NEVER**, so the next plain DENY on that request blocked the tool. Each
+  audited press now replaces the last one's mark.
+- **Open: an edit to `block` does not withdraw the armed request** for that
+  tool; the human can still approve it at the device. Withdrawing it needs a
+  disarm path and a verdict for the withdrawn request that no contract
+  defines yet.
 - **`tests/test_watch.py::test_live_run_keeps_long_tool_args_and_literal_markup`
   failed about 12% of runs.** It counted every `W` in the rendered output, and
   the random short code's alphabet contains `W` (1 - (31/32)^4 ≈ 12%). Fixed by
