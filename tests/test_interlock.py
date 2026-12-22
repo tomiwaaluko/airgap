@@ -901,7 +901,9 @@ def test_condition_5_rejects_a_press_handled_31_s_late_behind_unread_ticks() -> 
         (0.0, True),
         (5.0, True),
         (28.5, True),
-        (29.5, True),
+        (28.9, True),
+        (29.0, False),
+        (29.5, False),
         (30.0, False),
         (120.0, False),
     ],
@@ -912,8 +914,10 @@ def test_condition_5_bounds_how_late_a_press_may_be_handled(
     """Ordinary drain lag is not a denial; 30 s since the press is.
 
     The watchdog pinged when it saw the tick before the press, and the press
-    follows that ping's ack on the wire, so the host can show the press is
-    younger than `late_s`. Under 30 s is honoured; 30 s or more is refused.
+    follows that ping's ack on the wire. That ping vouches only from the
+    frame written before it, the arm a second earlier, so the host can show
+    the press younger than `late_s` plus that second. Under 30 s is honoured;
+    30 s or more is refused.
     """
 
     async def scenario() -> None:
@@ -1697,7 +1701,9 @@ class _FifoLink:
     frame the device sent it for, and otherwise raises, while its own ack
     still arrives in its turn. Every ack that arrives is reported by id, in
     arrival order, matched or not. Arrived lines wait, in order, until the
-    host reads them.
+    host reads them. A line the device never sent can be landed at the host
+    ahead of device lines still in transit, and one under the id of each
+    frame in `extra_ack_on_write` lands the instant that frame is written.
     """
 
     def __init__(self, clock: Clock) -> None:
@@ -1705,6 +1711,7 @@ class _FifoLink:
         self.latency_ms = 0
         self.ping_ack_delay_ms = 0
         self.ping_acks_lost = False
+        self.extra_ack_on_write: set[int] = set()
         self.writes: list[bytes] = []
         self.sent: list[bytes] = []
         self.late_acks = 0
@@ -1735,6 +1742,9 @@ class _FifoLink:
         command_id = int(payload["id"])
         written_ms = self._now_ms()
         self._flush_scheduled(written_ms)
+        if command_id in self.extra_ack_on_write:
+            self.extra_ack_on_write.discard(command_id)
+            self.inject_ack(command_id, at_ms=written_ms)
         if payload["cmd"] == "ping" and self.ping_acks_lost:
             pass
         elif payload["cmd"] == "ping" and self.ping_ack_delay_ms:
@@ -1781,6 +1791,16 @@ class _FifoLink:
                 self._in_flight[index] = (arrival_ms, _ack_line(as_id))
                 return
         raise AssertionError(f"no ack for {command_id} is in flight")
+
+    def inject_ack(self, command_id: int, *, at_ms: int) -> None:
+        """Land an ack line the device never sent at the host at `at_ms`.
+
+        It queues behind lines that have already arrived by then but ahead of
+        any device line still in transit, the way a line corrupted or forged
+        near the host would.
+        """
+        index = sum(1 for arrival_ms, _ in self._in_flight if arrival_ms <= at_ms)
+        self._in_flight.insert(index, (at_ms, _ack_line(command_id)))
 
     def next_arrived(self) -> bytes | None:
         self._take_arrived()
@@ -1897,6 +1917,18 @@ class _FifoRig:
             if drain:
                 await self.drain_rest()
         self.at(until_ms)
+
+    async def run_to_ping(self, after_ms: int) -> int:
+        """Drain look by look until a ping is written at or after `after_ms`.
+
+        Float host time can put a ping one look later than 500 ms after the
+        last, so its time is found, not assumed.
+        """
+        await self.run_to(after_ms - 1, drain=True)
+        written = len(self.pings())
+        while len(self.pings()) == written:
+            await self.run_to(self._next_look_after(self.now_ms), drain=True)
+        return self.now_ms
 
     def at(self, ms: int) -> None:
         self.now_ms = ms
@@ -2066,10 +2098,44 @@ def test_a_ping_acked_after_the_press_does_not_vouch_for_it() -> None:
 
 
 def test_a_ping_acked_just_before_the_press_vouches_for_it() -> None:
-    """The loop resumes and pings, and the press follows that ping's ack.
+    """The loop resumes and pings twice, and the press follows the second's ack.
 
-    The press was sent after the ping was written, so it is younger than
-    the 100 ms since, though the arm and every earlier ping are 31 s old.
+    The second ping vouches from the first, written 500 ms before it, so the
+    press is shown younger than the 600 ms since, though the arm and every
+    ping before the stall are 31 s old.
+    """
+
+    async def scenario() -> None:
+        rig = _FifoRig()
+        await _stall_after_watching_to_10_s(rig, 41_000)
+        await rig.look()
+        rig.at(41_500)
+        await rig.look()
+        ack = rig.link.last_ping_ack()
+        rig.at(41_520)
+        press = rig.press_now()
+        rig.at(41_600)
+
+        await rig.drain_through(press)
+
+        assert rig.link.sent.index(ack) < rig.link.sent.index(press)
+        assert rig.resolves == [(RID, Verdict.APPROVED, DecidedBy.HUMAN)]
+        assert len(rig.closes()) == 1
+
+    _run(scenario())
+
+
+def test_the_first_ping_after_a_stall_vouches_only_from_the_frame_before_it() -> None:
+    """The loop resumes after 31 s and pings once; the press follows its ack.
+
+    That ack is the ping's own and the press is 80 ms old. But acks match on
+    id alone, and one line the device never sent, landing as the ping is
+    written, looks the same while the press could still be in transit from
+    before the stall (the stall cases of
+    `test_one_extra_ack_under_the_id_of_the_ping_being_written_dates_nothing_later`).
+    So the ping shows the press younger only than the frame written before
+    it, the last ping before the stall, and with the arm as old nothing shows
+    the press under 30 s. It is refused; the next ping, 500 ms on, vouches.
     """
 
     async def scenario() -> None:
@@ -2084,8 +2150,8 @@ def test_a_ping_acked_just_before_the_press_vouches_for_it() -> None:
         await rig.drain_through(press)
 
         assert rig.link.sent.index(ack) < rig.link.sent.index(press)
-        assert rig.resolves == [(RID, Verdict.APPROVED, DecidedBy.HUMAN)]
-        assert len(rig.closes()) == 1
+        _refused(rig)
+        assert rig.supervisor.healthy is True
 
     _run(scenario())
 
@@ -2159,7 +2225,8 @@ def test_a_ping_under_an_id_whose_ack_was_once_late_never_vouches(
     An earlier command timed out under the id the first ping then takes. Its
     ack could still be on its way and be taken for the ping's, placing a ping
     written now ahead of a press sent long before. The arm is 40 s old, so
-    the ping is the only thing that could vouch.
+    the ping is the only thing that could vouch, from the LED frame written
+    just before it.
     """
     ping_id = _first_ping_id()
 
@@ -2187,6 +2254,7 @@ def test_a_ping_under_an_id_whose_ack_was_once_late_never_vouches(
             with pytest.raises(AckTimeout):
                 await supervisor.send(LedCommand(id=ping_id, state=LedState.RED))
         clock.advance(40.0)
+        await supervisor.send(LedCommand(id=2, state=LedState.AMBER))
         await feed(tick_line(40_100, armed=True))
         assert json.loads(transport.writes[-1].decode("ascii")) == {
             "id": ping_id,
@@ -2511,5 +2579,177 @@ def test_an_ack_back_under_an_id_nothing_awaits_leaves_its_frame_owed(
             _refused(rig)
         assert rig.supervisor.healthy is True
         assert rig.recorded(AuditEvent.SAFE_STATE) == []
+
+    _run(scenario())
+
+
+_LAST_PING_AFTER_MS = 50_000
+"""The last ping before the press is the first at or after this, 50 s past the arm."""
+
+
+async def _lag_link(rig: _FifoRig, latency_ms: int) -> None:
+    """From 2 s after the arm, raise every line's lag to `latency_ms`.
+
+    Each step adds at most a second, so ticks still arrive within the 3 s
+    Rule 5 allows: the link is slow, not lost. By the time a press after
+    `_LAST_PING_AFTER_MS` is judged, every tick sighting the Supervisor still
+    keeps is lagged too, so none of them shows the press 30 s old.
+    """
+    await rig.run_to(2_000, drain=True)
+    while rig.link.latency_ms < latency_ms:
+        rig.link.latency_ms = min(rig.link.latency_ms + 1_000, latency_ms)
+        await rig.run_to(rig.now_ms + 1_000, drain=True)
+
+
+async def _resume_after_stall(rig: _FifoRig, last_ping_ms: int, stall_s: int) -> int:
+    """No look for `stall_s` beyond one ping interval, then one look that pings.
+
+    The look lands 550 ms plus the stall after the last ping, so the next
+    ping is due there whatever float host time makes of 500 ms. The device
+    keeps ticking throughout and nothing is drained.
+    """
+    resume_ms = last_ping_ms + 550 + stall_s * 1_000
+    await rig.run_to(resume_ms - 1, drain=False, looks=False)
+    written = len(rig.pings())
+    await rig.run_to(resume_ms, drain=False)
+    assert len(rig.pings()) == written + 1
+    return resume_ms
+
+
+@pytest.mark.parametrize("stall_s", [0, 2, 5])
+@pytest.mark.parametrize("relay_gated", [True, False])
+def test_one_extra_ack_under_the_id_of_the_ping_being_written_dates_nothing_later(
+    relay_gated: bool, stall_s: int
+) -> None:
+    """One line under the next ping's id lands at the host as that ping is written.
+
+    Every device line lags 450 ms plus the host stall, `stall_s`, so each
+    ping's own ack misses its deadline, and the last one lands before the
+    next ping is written: nothing is owed when that one is. The press is
+    sent 200 ms after the last ping and is still in transit when the next
+    ping takes the extra line as its ack, inside the deadline. Dated from its
+    own write, that ping made a press 30.25 s plus the stall old look 29.9 s
+    old: approved/human and, relay-gated, a close. The host can show the
+    press younger only than the frame written before that ping, the last
+    ping, and by that the press is no younger than it is.
+    """
+
+    async def scenario() -> None:
+        rig = _FifoRig()
+        await rig.start(relay_gated=relay_gated)
+        await _lag_link(rig, 450 + stall_s * 1_000)
+        last_ping_ms = await rig.run_to_ping(_LAST_PING_AFTER_MS)
+        last = _ping_id(rig.pings()[-1])
+        await rig.run_to(last_ping_ms + 200, drain=True)
+        press = rig.press_now()
+        rig.link.extra_ack_on_write.add(last + 1)
+        resume_ms = await _resume_after_stall(rig, last_ping_ms, stall_s)
+        await rig.run_to(resume_ms + 29_900, drain=False)
+
+        await rig.drain_through(press)
+
+        assert last not in rig.link.answered
+        assert last + 1 in rig.link.answered
+        _refused(rig)
+        assert rig.supervisor.healthy is True
+        assert rig.released == []
+
+    _run(scenario())
+
+
+@pytest.mark.parametrize("stall_s", [0, 2, 5])
+@pytest.mark.parametrize("relay_gated", [True, False])
+def test_one_extra_ack_under_a_timed_out_ping_id_cannot_date_its_rewritten_ack(
+    relay_gated: bool, stall_s: int
+) -> None:
+    """The last ping times out, and one line under its id lands before the next.
+
+    Every device line lags 600 ms plus the host stall, `stall_s`, so the
+    last ping's own ack lands inside the next ping's wait, and the press,
+    sent just after that ack, follows it on the wire. The extra line struck
+    the last ping off as answered, so nothing was owed when the next ping was
+    written, and the late ack, rewritten in transit to the next ping's id,
+    was taken as that ping's own. Dated from its own write, the next ping
+    made a press 30.45 s plus the stall old look 29.9 s old. Dated from the
+    frame written before it, the last ping, the press looks as old as it is.
+    """
+
+    async def scenario() -> None:
+        rig = _FifoRig()
+        await rig.start(relay_gated=relay_gated)
+        await _lag_link(rig, 600 + stall_s * 1_000)
+        last_ping_ms = await rig.run_to_ping(_LAST_PING_AFTER_MS)
+        last = _ping_id(rig.pings()[-1])
+        press = rig.press_now()
+        rig.link.rewrite_in_flight_ack(last, last + 1)
+        rig.link.inject_ack(last, at_ms=last_ping_ms + 200)
+        resume_ms = await _resume_after_stall(rig, last_ping_ms, stall_s)
+        await rig.run_to(resume_ms + 29_900, drain=False)
+
+        await rig.drain_through(press)
+
+        assert last not in rig.link.answered
+        assert last + 1 in rig.link.answered
+        _refused(rig)
+        assert rig.supervisor.healthy is True
+        assert rig.released == []
+
+    _run(scenario())
+
+
+@pytest.mark.parametrize("relay_gated", [True, False])
+def test_a_watched_press_28_s_old_just_before_the_next_ping_is_still_honoured(
+    relay_gated: bool,
+) -> None:
+    """The worst case the production loop leaves a watched press on a prompt link.
+
+    The host looks every 50 ms and pings every 500 ms. The press is sent
+    490 ms after a ping, just before the next, and judged 28.0 s later, 40 s
+    after the arm. The ping it follows vouches only from the frame written
+    before it, the ping a full interval earlier: 28.99 s, still under 30.
+    """
+
+    async def scenario() -> None:
+        rig = _PacedRig(look_every_ms=50)
+        await rig.start()
+        await rig.arm(relay_gated=relay_gated)
+        pressed_at = _PRESS_AT_MS + 490
+        await rig.run_to(pressed_at, drain=True)
+        press = rig.press_now()
+        await rig.run_to(pressed_at + 28_000, drain=False)
+
+        await rig.drain_through(press)
+
+        assert rig.resolves == [(RID, Verdict.APPROVED, DecidedBy.HUMAN)]
+        assert len(rig.closes()) == (1 if relay_gated else 0)
+
+    _run(scenario())
+
+
+def test_a_ping_after_a_stall_vouches_from_any_frame_written_just_before_it() -> None:
+    """The loop resumes after a 31 s stall, writes an LED frame, then pings.
+
+    The frame before the ping need not be a ping. It was written 10 ms
+    before the ping and answered before it, so the press that follows the
+    ping's ack is shown younger than that, though the arm and every earlier
+    ping are 31 s old.
+    """
+
+    async def scenario() -> None:
+        rig = _FifoRig()
+        await _stall_after_watching_to_10_s(rig, 41_000)
+        await rig.supervisor.send(LedCommand(id=5, state=LedState.AMBER))
+        rig.at(41_010)
+        await rig.look()
+        ack = rig.link.last_ping_ack()
+        rig.at(41_020)
+        press = rig.press_now()
+        rig.at(41_100)
+
+        await rig.drain_through(press)
+
+        assert rig.link.sent.index(ack) < rig.link.sent.index(press)
+        assert rig.resolves == [(RID, Verdict.APPROVED, DecidedBy.HUMAN)]
+        assert len(rig.closes()) == 1
 
     _run(scenario())

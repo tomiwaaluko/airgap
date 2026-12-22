@@ -88,12 +88,29 @@ class _AckedWrite(NamedTuple):
     """A frame written at host time `written_at` whose ack followed `lines_before`.
 
     The device cannot ack a frame before it is written, and its line is FIFO,
-    so every device line read after the first `lines_before` was sent after
-    `written_at`. No bound on how long a line takes to cross is needed.
+    so if the line taken as the frame's ack was its own, every device line
+    read after the first `lines_before` was sent after `written_at`. No bound
+    on how long a line takes to cross is needed. Acks match on id alone, so
+    the line may not have been its own; `_VouchingPing` is what survives that.
     """
 
     written_at: float
     lines_before: int
+
+
+class _VouchingPing(NamedTuple):
+    """A ping acked in time while no earlier frame was owed an ack.
+
+    `written_at` and `lines_before` are as for `_AckedWrite`. `since` is when
+    the frame written just before the ping was. Whichever line the ping took
+    as its ack, every device line read after it was sent after `since`, given
+    at most one line that answers none of the Supervisor's frames
+    (`_note_ping`).
+    """
+
+    written_at: float
+    lines_before: int
+    since: float
 
 
 class Supervisor:
@@ -131,9 +148,10 @@ class Supervisor:
         self._arm_acked_device_t: int | None = None
         self._arm_sent_at: float | None = None
         self._arm_write: _AckedWrite | None = None
-        self._pings: list[_AckedWrite] = []
+        self._pings: list[_VouchingPing] = []
         self._last_ping_at: float | None = None
         self._writes_in_flight = 0
+        self._last_written_at: float | None = None
         self._owed: dict[int, int] = {}
         self._acks_settled = transport.acks_arrived()
         self._late_ids: set[int] = set()
@@ -524,14 +542,18 @@ class Supervisor:
         """Read the clock before the frame goes out: an ack cannot precede it.
 
         A ping also notes then whether any earlier frame's ack is still owed,
-        because one that is could come back under the ping's id.
+        because one that is could come back under the ping's id, and when the
+        frame before it was written, which is as far back as its ack vouches.
+        Write times are noted in the order frames reach the port: nothing
+        awaits between reading the clock and the transport's write.
         """
         if isinstance(cmd, ArmCommand) and cmd.req == self._armed:
             self._note_arm_sent()
         frame = encode(cmd)
         written_at = self._clock()
+        previous_at, self._last_written_at = self._last_written_at, written_at
         self._settle_acks()
-        nothing_owed = isinstance(cmd, PingCommand) and not self._owed
+        since = previous_at if isinstance(cmd, PingCommand) and not self._owed else None
         self._owed[cmd.id] = self._owed.get(cmd.id, 0) + 1
         self._writes_in_flight += 1
         try:
@@ -555,7 +577,7 @@ class Supervisor:
             self._sent_lcd.append(now)
         elif isinstance(cmd, RelayCommand) and cmd.closed is True:
             self._sent_relay.append(now)
-        await self._after_write(cmd, ack, generation, written_at, nothing_owed)
+        await self._after_write(cmd, ack, generation, written_at, since)
         return ack
 
     def _settle_acks(self) -> None:
@@ -576,7 +598,10 @@ class Supervisor:
         line from an extra one. An id evicted from the transport's list is
         missing, which also only leaves a frame owed. An extra line under the
         very id of a frame still owed does strike it off: nothing in the line
-        tells it from that frame's own ack.
+        tells it from that frame's own ack, which may then still be on its
+        way while nothing looks owed. That is why a ping vouches only from
+        the frame written before it (`_note_ping`): one such line cannot make
+        a press look younger than it is.
         """
         arrived = self._transport.acks_arrived()
         if arrived <= self._acks_settled:
@@ -605,24 +630,50 @@ class Supervisor:
         ack: Ack,
         generation: int,
         written_at: float,
-        nothing_owed: bool,
+        since: float | None,
     ) -> None:
         """Keep a ping only if it was this arm's and its ack can be placed.
 
         Only an ack inside the deadline gets here; a late one raised instead,
-        so it never vouches. Acks are matched on id alone (spec/01), so an ack
-        still owed when the ping was written, sent before the ping, may come
-        back under the ping's id, rewritten in transit, and be taken for the
-        ping's own (D1). So a ping vouches only if, when it was written, every
-        earlier frame's ack had come back under that frame's own id. That
-        holds across arms: a late ack from before the arm can pass for the
-        arm's, leaving the arm's own owed. And once any command's ack under an
-        id was late, that id never vouches either. Pings 30 s old can never
-        vouch again and go.
+        so it never vouches. Acks are matched on id alone (spec/01), so the
+        line a ping takes as its ack need not be the device's answer to it:
+        an earlier frame's ack rewritten in transit (D1) or a line answering
+        none of our frames (R2) passes as well. So a ping is kept only if
+        every earlier frame was struck off as answered when it was written
+        (`_settle_acks`), and it vouches only from `since`, when the frame
+        written just before it was, never from its own write. With at most one
+        line that answers none of our frames, whichever line the ping took:
+
+        - Its own ack, or that of a frame written while it waited, was sent
+          after the ping was written.
+        - The one line answering none of our frames: then the k lines that
+          struck off the k earlier frames were real acks, each answering a
+          different frame, so the previous frame's own ack was read before
+          the ping was written. A press read after the ping's line was read
+          after that ack, so on the FIFO line it was sent after it too.
+        - A real ack of an earlier frame G: that line is G's own ack, read
+          after the ping was written, so some other line struck G off. Of the
+          k lines striking off earlier frames at most one answers none of our
+          frames, and each real one answers a different frame, never G, so
+          every earlier frame but G had its own ack read before the ping was
+          written. Were G not the previous frame, G's ack would have been
+          read after the previous frame's, though the device acks frames in
+          the order they reach it. So G is the previous frame, and the press
+          follows its ack.
+
+        A frame or ack lost on the way only removes a real line, so it cannot
+        help. A second line answering none of our frames, under an owed id,
+        lets the line taken be the ack of a frame one further back: this rule
+        does not cover two or more.
+
+        The rule that nothing is owed holds across arms: a late ack from
+        before the arm can pass for the arm's, leaving the arm's own owed. Once
+        any command's ack under an id was late, that id never vouches either.
+        Pings 30 s old can never vouch again and go.
         """
         if (
-            not ack.ok
-            or not nothing_owed
+            since is None
+            or not ack.ok
             or cmd.id in self._late_ids
             or generation != self._arm_generation
             or self._armed is None
@@ -636,7 +687,7 @@ class Supervisor:
         self._pings = [
             ping for ping in self._pings if now - ping.written_at < _INTERLOCK_WINDOW_S
         ]
-        self._pings.append(_AckedWrite(written_at, lines_before))
+        self._pings.append(_VouchingPing(written_at, lines_before, since))
 
     def _forget_acked_writes(self) -> None:
         self._arm_write = None
@@ -646,13 +697,14 @@ class Supervisor:
     async def _ping_if_due(self) -> None:
         """Keep wire-order proof of a press's age while a request waits.
 
-        A ping written at W whose ack the device sends before a press shows
-        the press originated after W, and once the arm is 30 s old that is
-        the only thing condition 5 can pass on. A ping waits for any write in
-        flight and for room under the global rate, so it never queues, never
-        displaces a command, and its own timeout is the only one caught here.
-        A late ack proves nothing and is no fault: Rule 5 still answers to
-        ticks and relay acks, not pings.
+        A ping whose ack comes before a press shows the press originated after
+        the frame written just before the ping (`_note_ping`), and once the
+        arm is 30 s old that is the only thing condition 5 can pass on. A ping
+        every 0.5 s keeps that frame, usually the last ping, recent. A ping
+        waits for any write in flight and for room under the global rate, so
+        it never queues, never displaces a command, and its own timeout is the
+        only one caught here. A late ack proves nothing and is no fault: Rule 5
+        still answers to ticks and relay acks, not pings.
         """
         if (
             self._armed is None
@@ -682,10 +734,10 @@ class Supervisor:
         ack: Ack,
         generation: int,
         written_at: float,
-        nothing_owed: bool,
+        since: float | None,
     ) -> None:
         if isinstance(cmd, PingCommand):
-            self._note_ping(cmd, ack, generation, written_at, nothing_owed)
+            self._note_ping(cmd, ack, generation, written_at, since)
             return
         if isinstance(cmd, ArmCommand) and ack.ok and cmd.req == self._armed:
             self._seq += 1
@@ -882,11 +934,13 @@ class Supervisor:
         handled says nothing about when that was: it may have waited in the
         queue, in the port, or on a slow line, with newer ticks behind it
         (R-1). The proof is host time and wire order. A press carrying R was
-        written after `arm` R was first written. A frame written at W cannot
-        be acked before W, so a press that follows a ping's ack on the FIFO
-        line was written after W. Each makes the press younger than `now - W`
-        and the least of those must be under 30 s; with neither, the press is
-        refused. Pings keep that proof current while a request waits.
+        written after `arm` R was first written. A press that follows a ping's
+        ack on the FIFO line was written after the frame before that ping was
+        written (`_note_ping`); not after the ping itself, because acks match
+        on id alone and one stray line can stand in for the ping's own. Each
+        makes the press younger than `now` less that write time, and the least
+        of those must be under 30 s; with neither, the press is refused. Pings
+        keep that proof current while a request waits.
 
         No bound on how long a line takes to cross is assumed. spec/01's
         100 ms is the device's deadline for acking a command, not a limit on
@@ -911,7 +965,7 @@ class Supervisor:
         if not self._press_t_consistent(press_t, now):
             return False
         bounds = [
-            now - ping.written_at
+            now - ping.since
             for ping in self._pings
             if ping.lines_before < self._approve_lines_read
         ]
@@ -930,6 +984,14 @@ class Supervisor:
         frame whose ack came before the tick on the wire: the tick was sent
         after that write and the press before now. Drift is allowed, and one
         millisecond because `millis()` counts whole ones.
+
+        A ping counts here from its own write, not from the earlier frame it
+        vouches from. This check only refuses, and a later write time refuses
+        more. When the line a ping took was its own ack, the tick really was
+        sent after the ping was written, so a true `t` still passes; only a
+        stray line standing in for that ack can make it refuse a true one,
+        which fails closed. The earlier time would let through a `t` inflated
+        by as much as the gap between the two writes.
         """
         tick_t = self._approve_prev_tick_t
         if tick_t is None:
