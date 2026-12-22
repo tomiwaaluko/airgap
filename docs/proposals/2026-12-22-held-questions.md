@@ -23,11 +23,11 @@ changed.
 |---|---|---|---|
 | E-1 | Keep what the code does: record the human's approval, release the agent, then close the relay. Fix the table in spec/02 that lists the close first, and the sentence under it that numbers the verdict's step. | spec/02, spec/03, DESIGN D8b | A test that pins the current order |
 | E-2 | Add one audit event, `policy_changed`, written before any policy edit takes effect. Store dashboard edits in the database only together with that audit row. | spec/05, spec/03 | Only the `smallint` bound on edits. The event name must exist in spec/05 before `vocab.py` can carry it |
-| E-3 | When several policy rows match a tool, the strictest decides, so a block, NEVER included, always wins. The full rule needs one decision from you on the relay (below). | spec/05 | The "a matching block always wins" half, and NEVER rows that escape non-self-matching metacharacters (`x[y]`) |
+| E-3 | When several policy rows match a tool, the strictest decides, so a block, NEVER included, always wins. The full rule needs one decision from you on the relay (below). | spec/05 | The "a matching block always wins" half, and NEVER rows that escape every glob metacharacter (`x[y]`, `*`, `x?`) |
 | E-4 | A device reset is a denial: verdict `denied`, reason `device_reset`, decided by `system`. Reword the two sentences that say otherwise. | spec/00, spec/03, AGENTS.md | None. The code already does this |
 | I-9 | An auto-approval never changes the LCD while any request is waiting for a human, arming waits one second after an auto-approval's LCD write, and an LCD that Rule 3 would queue is not sent. | DESIGN §9 (clarification) | Yes |
-| L-1 | Keep the request size and depth bounds as they are and write them into spec/03. Every refusal reaches the agent as a `DENIED:` text, never as an error. | spec/03 | The MCP refusal mapping |
-| L-2 | NEVER survives a restart, as DESIGN §12 Q1 already decided. | spec/05 (one paragraph) | Yes: write-through to `policies`, retried until stored, changing only the action of a stored row; queued requests for the tool are refused |
+| L-1 | Keep the request size and depth bounds as they are and write them into spec/03. Every refusal reaches the agent as a `DENIED:` text, never as an error. | spec/03 | The MCP refusal mapping, and a 1 KiB bound on a tool name's NEVER pattern |
+| L-2 | NEVER survives a restart, as DESIGN §12 Q1 already decided. | spec/05 (one paragraph) | Yes: write-through to `policies`, each block retried on its own until stored, with lock and statement timeouts, changing only the action of a stored row; queued requests for the tool are refused before they can arm |
 | L-3 | Keep 6/min per tool per actor, and add an overall ceiling and a cap on pending requests, so changing the actor string no longer gets around the limit. | spec/03, DESIGN T4 and NF12 | None. These are new contract values |
 | L-4 | Keep counting ticks that have arrived; today's behaviour fails closed. Document the stuck-drain case now, and add a long stuck-drain trigger only once L-3's ceiling exists. | DESIGN §8 now, spec/02 Rule 5 later | None |
 
@@ -174,7 +174,7 @@ at the base) rewrites the in-memory table and audits nothing. `PUT
 /policies/{pattern}` (`:1302-1308`) calls it. The NEVER path, `_block_tool`
 (`:838-864`), audits nothing either. The press is traceable through its own
 `button` and `resolved` rows, but the table change is not. Dashboard edits
-are also never stored: `scripts/run_broker.py:125` loads `policies` once at
+are also never stored: `scripts/run_broker.py:127` loads `policies` once at
 startup and nothing writes the table back, so a dashboard edit disappears on
 restart.
 
@@ -201,7 +201,7 @@ approval"). Do not store dashboard edits before the audit event exists:
 storing them earlier would make an unaudited widening survive restarts.
 
 **Implemented here.** Only the bound: `PolicyUpdate.min_dial` and `dwell_s`
-are limited to `smallint` (`broker.py:269`), so an out-of-range edit is a
+are limited to `smallint` (`broker.py:286`), so an out-of-range edit is a
 `422` and never reaches the live table. It could not wait for this item: an
 unbounded value in the live table broke L-2's NEVER write-through (see
 there). The audit event is not implemented: `AuditEvent` cannot gain a value
@@ -209,7 +209,11 @@ that spec/05 does not list. After the edit: add `POLICY_CHANGED` to
 `vocab.py`, audit in `upsert_policy` and `_block_tool`, and store `PUT` edits
 with a writer that replaces the whole row. L-2's `policy_writer` deliberately
 changes only `action` on a row the table already holds, so it must not be
-reused for `PUT` as it is.
+reused for `PUT` as it is. Two more things the `PUT` writer must do: a stored
+`PUT` on a pattern must cancel any NEVER block for that pattern still waiting
+in the retry set (`Broker._unwritten_blocks`), or the retry later overwrites
+the newer edit; and the path pattern needs the same `MAX_TOOL_PATTERN_BYTES`
+bound as a NEVER row (L-1), or it can be unstorable in the same way.
 
 **Proposed diff.** Sibling sweep: `vocab.py` and `tests/test_spec_lint.py`
 (same commit as the code), DESIGN N-T8 and R7 (already correct), AIR-13
@@ -289,7 +293,7 @@ one tool. The table has no order column.
 **What the code did at the base.** First match in list order everywhere:
 `Broker._current_rule` and `_match_policy` (`broker.py:783-798`) and the
 Warden's `_find_rule` (`warden.py:314-318`). The live broker builds that list
-with `select(Policy)` and no `ORDER BY` (`scripts/run_broker.py:125`), so the
+with `select(Policy)` and no `ORDER BY` (`scripts/run_broker.py:127`), so the
 winner depended on the order Postgres returned rows in, and an UPDATE moves a
 row in heap order. The base tests pinned the shadowing as the open question:
 `tests/test_broker.py:2456` (`shadowed_by_an_earlier_broader_row`, expected
@@ -340,22 +344,29 @@ The diff below writes the recommended answer.
 **Implemented here (option 2 only, because it needs no spec text and only
 narrows).**
 
-- `airgap.policy.governing_rule` (`src/airgap/policy.py:49`): a matching
+- `airgap.policy.governing_rule` (`src/airgap/policy.py:45`): a matching
   `block` row governs wherever it sits; otherwise the first match. The broker
-  (`Broker._current_rule`, `broker.py:860`), the Warden (`_find_rule`,
+  (`Broker._current_rule`, `broker.py:879`), the Warden (`_find_rule`,
   `warden.py:314`) and the demo loader use it, so the Warden's snapshot and
   the broker's re-resolution agree.
 - `airgap.policy.literal_pattern` (`policy.py:33`): a NEVER row's pattern
-  matches the pressed name. A name that already matches itself, such as a
-  literal `db.drop_*`, is kept as written, so the in-place edit of that row
-  still happens; it then also blocks the other names it matches, which only
-  narrows. An escaped name matches the pressed name alone.
+  matches the pressed name and no other. Every `*`, `?` and `[` is written as
+  a one-character set. An earlier version kept a name that already matched
+  itself as written, so NEVER on a tool named `*` stored a row that blocked
+  every tool, durably, and `x?` blocked `xa`. A broader row that happens to
+  match the name, such as an operator's `db.drop_*`, is no longer edited by a
+  NEVER on a tool literally named `db.drop_*`; that tool gets its own
+  `db.drop_[*]` row.
 - Tests: `tests/test_policy.py:289-403`, including Hypothesis properties that
   `governing_rule` is never more permissive than first match, and that any
   matching block blocks for every row order, Warden verdict and dial.
   `tests/test_broker.py` NEVER cases now expect `block` behind a broader
-  `escalate` or `auto_approve` row and for `x[y]`. The NEVER property test
-  asserts the pressed tool is blocked at every dial.
+  `escalate` or `auto_approve` row and for `x[y]`, and expect a NEVER on a
+  tool named `*`, `x?` or `db.drop_*` to leave every other tool where it was.
+  The NEVER property test asserts the pressed tool is blocked at every dial.
+  `tests/test_policy.py::test_literal_pattern_holds_on_metacharacter_dense_names`
+  checks, over names drawn from `*?[]!-^\`, that the pattern matches its own
+  name and no other.
   `tests/test_warden.py::test_check_policy_and_resolution_see_a_block_behind_a_broader_row`
   covers the Warden side.
 - Not implemented until you decide: escalate, `min_dial` and `relay_gated`
@@ -393,11 +404,11 @@ Tickets to reopen: AIR-11 (resolver), AIR-12 (Warden `check_policy`), AIR-9
 +column, and nothing may depend on the order rows are stored or returned in.
 +
 +A NEVER press writes a `block` row whose `tool_pattern` matches the pressed
-+tool name: a name that fails to match itself as a glob (`x[y]`) is written
-+with each `*`, `?` or `[` as a one-character set (`x[[]y]`), so it matches
-+only that tool, while a name that already matches itself (such as `db.drop_*`)
-+is written as it is, so an existing matching row edits in place; such a row
-+may also match other tools, which only blocks more.
++tool name and no other: each `*`, `?` and `[` in the name is written as a
++one-character set (`x[y]` as `x[[]y]`, `db.drop_*` as `db.drop_[*]`), so a
++tool whose name looks like a glob blocks only itself. A row already bearing
++that escaped pattern is edited in place; a broader row that happens to match
++the name, such as `db.drop_*`, is left as it is.
 +
  Policy rows are evaluated **after** the Warden and can only narrow its proposal.
  The resolution table:
@@ -544,7 +555,7 @@ than the one a press would approve. The 1 s hold can delay an arm, and so
 NF1's 500 ms target, only when an auto-approval wrote the LCD while nothing
 else was pending.
 
-**Implemented here.** `Broker._show_auto_approved` (`broker.py:569`),
+**Implemented here.** `Broker._show_auto_approved` (`broker.py:586`),
 `LCD_WINDOW_S = 1.0` (`broker.py:69`), and `Supervisor.can_write_now`
 (`supervisor.py:189`), a read-only query the LCD is sent only under. A frame
 Rule 3 queues is written on some later send or tick, after whatever ran in
@@ -609,7 +620,7 @@ verbatim in `jsonb`. No size or depth bound is stated.
 
 **What the code does.** `MAX_TOOL_ARGS_DEPTH = 32`, `MAX_RECORD_BYTES = 64 KiB`,
 `MAX_BODY_BYTES = 256 KiB` (`broker.py:71-73`), enforced by `ApprovalIn`
-(`:213-257`) and the `_BodyLimit` middleware (`:1225-1268`). Commits
+(`:214-274`) and the `_BodyLimit` middleware (`:1268-1311`). Commits
 `d08b065`, `9671d26` and `c43ad14` record why: each bound sits below a reader
 that otherwise faulted, and a fault was a Rule 5 trip that released every
 pending request as `link_lost`. Separately, at the base `mcp_server.py:155` called
@@ -639,6 +650,22 @@ given)`; parsing it raised. Tests in `tests/test_mcp_server.py`
 code. This is consistent with spec/03 as written ("Returns a single
 text block"), so it needed no edit.
 
+**Also implemented here: a bound on `tool_name`.** `MAX_TOOL_PATTERN_BYTES =
+1 KiB` (`broker.py:74`), checked by `ApprovalIn._blockable_name`
+(`broker.py:233`) on the escaped pattern a NEVER would store, in UTF-8, so a
+`*`, `?` or `[` counts three bytes. `policies.tool_pattern` is a btree primary
+key, and PostgreSQL refuses an entry over 2704 bytes: a tool name of a few KB
+of incompressible text made its NEVER row unstorable ("index row size 4016
+exceeds btree version 4 maximum 2704 for index policies_pkey"), so the block
+held only until the next restart. The refusal is a `422` with "too large to
+record", which the MCP server already maps to a `DENIED:` text. Tests:
+`tests/test_broker.py::test_largest_blockable_tool_name_passes_the_boundary`,
+`::test_a_tool_name_whose_never_row_cannot_be_stored_is_refused`, and, against
+real Postgres,
+`tests/test_seed_demo.py::test_the_longest_accepted_tool_name_has_a_storable_never_row`,
+which also shows the 4000-byte row failing. The 64 KiB boundary test no longer
+covers `tool_name`, which has this tighter bound instead.
+
 ````diff
 --- a/docs/spec/03-broker-api.md
 +++ b/docs/spec/03-broker-api.md
@@ -652,13 +679,15 @@ text block"), so it needed no edit.
  
  > **v1.1 (2026-08-23), plan review I3.** Added the `ui_ro` scope. The terminal
  > reader would otherwise have held a token that can rewrite the policy table.
-@@ -98,6 +102,15 @@
+@@ -98,6 +102,17 @@
  - `POST /request_approval` requires `Content-Type: application/json` and rejects
    any request carrying an `Origin` header — no legitimate agent sends one, and it
    closes the simple-cross-origin path.
 +- A `POST /request_approval` body over **256 KiB** is refused with `413` before
 +  it is parsed. A request whose `actor`, `tool_name`, `tool_args` and
 +  `justification` exceed **64 KiB** in `spec/05` canonical JSON, whose
++  `tool_name` exceeds **1 KiB** in UTF-8 once each `*`, `?` and `[` is
++  written as a one-character set (so its NEVER row fits the key), whose
 +  `tool_args` nest objects or arrays deeper than **32** (the top-level object
 +  is depth 1), or that carries a non-finite number, or a C0 control character
 +  or text that is not valid Unicode in any string, is refused with `422`. A
@@ -668,7 +697,7 @@ text block"), so it needed no edit.
  - The dashboard is a browser and **does** send `Origin`, so `ui`-scope routes
    check it against an allowlist instead of rejecting it, and `PUT /policies`
    additionally requires a double-submit CSRF token. v1.1's blanket `Origin`
-@@ -138,6 +151,10 @@
+@@ -138,6 +153,10 @@
  ```
  
  Returns a single text block: `"APPROVED: <reason>"` or `"DENIED: <reason>"`.
@@ -702,21 +731,34 @@ loop that Rule 5 invites all quietly revive every class a human rejected.
 **Implemented here (consistent with Q1 and the spec/05 table as written).**
 
 - `Broker(..., on_policy_write=...)` and `create_app(..., on_policy_write=...)`
-  (`broker.py:300,1361`). `_block_tool` (`broker.py:935`) applies the block in
-  memory. `_apply_supervisor_resolve` (`broker.py:753`) then applies the
+  (`broker.py:317,1404`). `_block_tool` (`broker.py:956`) applies the block in
+  memory. `_apply_supervisor_resolve` (`broker.py:772`) then applies the
   human's verdict, refuses every queued request the block now covers
-  (`_resolve_blocked_queue`, `broker.py:897`), and only then stores the block
-  (`_persist_block`, `broker.py:966`), so a slow or failing store never holds
-  the pressed request's caller. A write the store refuses is logged and
-  retried from `pump` every `POLICY_WRITE_RETRY_S` (5 s) until it is taken
-  (`_write_blocks_through`, `broker.py:972`); the block holds in memory
-  meanwhile, and nothing the store does can delay or undo it.
-- `scripts/run_broker.py:133` `policy_writer(factory)`: one
+  (`_resolve_blocked_queue`, `broker.py:916`), and only then stores the block
+  (`_persist_block`, `broker.py:987`), so a slow or failing store never holds
+  the pressed request's caller. The press writes only its own block. A write
+  the store refuses is logged and retried from `pump` every
+  `POLICY_WRITE_RETRY_S` (5 s) until it is taken (`_write_blocks`,
+  `broker.py:998`); each block is tried on its own, so one the store can
+  never take does not keep any other from being stored, as it did when the
+  loop returned at the first refusal. The block holds in memory meanwhile,
+  and nothing the store does can delay or undo it.
+- An unstored block is visible only in the log: each refusal is logged with
+  its traceback, then one `ERROR` line names every block still unstored and
+  says a restart would lose it. spec/03 fixes the `/health` body, so no field
+  was added; the proposed wording is below.
+- `scripts/run_broker.py:135` `policy_writer(factory)`: one
   `INSERT ... ON CONFLICT (tool_pattern) DO UPDATE` per row, `updated_by =
   "system"`. A missing row is inserted whole; a stored row changes only
   `action`, `updated_at` and `updated_by`, because the broker's copy of its
   other columns was read at startup and may be stale. Wired at
-  `run_broker.py:292`.
+  `run_broker.py:311`. The write runs on the event loop inside the press,
+  before the disarm is sent, so its transaction sets `lock_timeout = 100ms`
+  and `statement_timeout = 250ms` (`set_config(..., true)`, local to that
+  transaction). A row lock held elsewhere froze the loop there; now the write
+  fails and is retried. The bound is per write, so a `pump` retry of k
+  unstored blocks can hold the loop for up to k times 250 ms. Opening a new
+  connection is not covered by either timeout; see "Found along the way".
 - `scripts/seed_demo.py` `seed_policies` inserts only rows the table lacks
   (`ON CONFLICT DO NOTHING`), so a re-run cannot put a NEVER back to
   `escalate`.
@@ -725,6 +767,7 @@ loop that Rule 5 invites all quietly revive every class a human rejected.
   `::test_a_failed_never_write_still_blocks_the_tool_until_restart` (the
   block holds while the store refuses it),
   `::test_a_failed_never_write_is_retried_until_the_store_takes_it`,
+  `::test_a_never_the_store_always_refuses_cannot_stop_later_nevers_persisting`,
   `::test_never_records_the_verdict_before_the_write_through_runs`,
   `::test_a_queued_duplicate_of_a_never_pressed_tool_never_arms`,
   `::test_a_queued_duplicate_is_still_refused_when_its_refusal_cannot_be_audited`
@@ -733,11 +776,37 @@ loop that Rule 5 invites all quietly revive every class a human rejected.
   `tests/test_seed_demo.py::test_a_written_never_block_survives_a_restart_behind_a_broader_row`
   (reloaded in both orders), `::test_rerunning_the_seed_keeps_a_persisted_never_block`,
   `::test_never_from_a_broker_with_a_stale_table_keeps_the_stored_settings`
-  and `::test_an_out_of_range_edit_cannot_stop_never_surviving_a_restart`.
+  `::test_an_out_of_range_edit_cannot_stop_never_surviving_a_restart`,
+  `::test_a_never_write_behind_a_held_row_lock_fails_fast_and_a_retry_stores_it`
+  (SQLSTATE `55P03`), `::test_the_statement_timeout_bounds_a_never_write_on_its_own`
+  (`57014`) and `::test_the_longest_accepted_tool_name_has_a_storable_never_row`.
   `::test_live_broker_wires_the_policy_write_through` checks the production
-  wiring and the `ON CONFLICT` clause.
+  wiring, both timeouts and the `ON CONFLICT` clause.
 - Deliberately not done: storing dashboard `PUT` edits. That waits for E-2's
   audit event, as explained there.
+
+**Proposed wording for an unstored block in `/health`**, for a human to apply
+if wanted. It is not in the spec/05 diff below and needs no code beyond
+reporting `len(Broker._unwritten_blocks)`:
+
+````diff
+--- a/docs/spec/03-broker-api.md
++++ b/docs/spec/03-broker-api.md
+@@ -115,7 +115,12 @@
+ 
+ ### `GET /health`
+ 
+-`{"ok": true, "link": "up"|"down", "pending": 2}`
++`{"ok": true, "link": "up"|"down", "pending": 2, "unstored_blocks": 0}`
++
++`unstored_blocks` counts NEVER blocks that hold in the running broker but
++that the `policies` table has not yet stored; a restart would lose them. The
++broker retries each until it is stored. `ok` is `false` while it is above
++zero.
+ 
+ ## MCP tool contract
+ 
+````
 
 ````diff
 --- a/docs/spec/05-data-model.md
@@ -952,9 +1021,11 @@ spec/02 Rule 5, only after L-3 is accepted:
 ## Found along the way
 
 - **NEVER on a tool name with glob characters did not block that tool**
-  (`x[y]` blocked `xy`). Fixed under E-3 with `literal_pattern`.
+  (`x[y]` blocked `xy`). Fixed under E-3 with `literal_pattern`. The first
+  fix kept any name that matched itself, so NEVER on a tool named `*` stored a
+  row that blocked every tool, durably. Every `*`, `?` and `[` is now escaped.
 - **The live broker loaded `policies` in no fixed order**
-  (`scripts/run_broker.py:125`), so first-match precedence could change from
+  (`scripts/run_broker.py:127`), so first-match precedence could change from
   one restart to the next. Blocks no longer depend on it. The rest waits for
   E-3 option 1.
 - **Dashboard edits are not stored** and disappear on restart. That includes
@@ -966,20 +1037,46 @@ spec/02 Rule 5, only after L-3 is accepted:
   Postgres refused it, and after a restart the tool was back on its stored
   row, `auto_approve` included. Now refused with `422` (E-2, L-2).
 - **A request queued before a NEVER still armed** after the dead time, and an
-  APPROVE press on it approved the refused tool. A NEVER, and an edit to
-  `block`, now refuse every queued request the block covers, as `denied` by
-  `policy` with `policy_override` (`escalate` to `block`) audited first, and
-  the queue is checked again before each arm. A request still in triage was
-  already re-resolved against the current table.
+  APPROVE press on it approved the refused tool. A NEVER now refuses every
+  queued request the block covers, as `denied` by `policy` with
+  `policy_override` (`escalate` to `block`) audited first, and the queue is
+  checked again before each arm. A request still in triage was already
+  re-resolved against the current table. An edit to `block` is seen only at
+  that check before the next arm: an earlier version refused queued requests
+  inside the `PUT` handler, and spec/03 lets no HTTP surface resolve a
+  request. The caller is still released, once the armed request resolves
+  (`tests/test_broker.py::test_a_queued_request_blocked_by_a_policy_edit_never_arms_and_is_released`).
+- **One NEVER the store could never take stopped every later NEVER from
+  being stored**: the retry loop returned at its first refusal. Each block is
+  now tried on its own, and `tool_name` is bounded so a NEVER row always fits
+  the primary key (L-1, L-2).
+- **The NEVER write could freeze the event loop** on a row lock held
+  elsewhere, inside the press and before the disarm. It now runs with
+  `lock_timeout` and `statement_timeout` and is retried (L-2).
+- **`scripts/seed_demo.py` printed "no auto_approve rows; relay_gated is
+  escalate"** whatever the table held, although seeding now only inserts
+  missing rows. It now reads the table back and prints its `auto_approve`
+  rows and each `relay_gated` row with its action.
 - **Re-running `scripts/seed_demo.py` reverted a stored NEVER** by merging its
   rows over the table. It now inserts only missing rows (L-2).
 - **A NEVER press whose `resolved` row failed to record stayed marked
   NEVER**, so the next plain DENY on that request blocked the tool. Each
   audited press now replaces the last one's mark.
 - **Open: an edit to `block` does not withdraw the armed request** for that
-  tool; the human can still approve it at the device. Withdrawing it needs a
-  disarm path and a verdict for the withdrawn request that no contract
-  defines yet.
+  tool; the human can still approve it at the device. This is also true on
+  `main`. Withdrawing it needs a disarm path and a verdict for the withdrawn
+  request that no contract defines yet.
+- **Open, once `PUT` edits are stored: a later `PUT` on a pattern must cancel
+  that pattern's pending NEVER retry.** Today `PUT` edits live in memory only,
+  so a retry that stores `block` after a later edit to the same pattern only
+  narrows what a restart loads. With stored edits it would overwrite the newer
+  edit in the table (E-2).
+- **Open: opening a database connection has no timeout.** `lock_timeout` and
+  `statement_timeout` bound the NEVER write once connected. A Postgres that
+  accepts the TCP connection and then stalls (a paused container, for
+  example) can still hold the event loop while a new pooled connection is
+  opened. Bounding it needs a connect or socket timeout on the writer's
+  engine (`models.engine()` passes none), or the write moved off the loop.
 - **`tests/test_watch.py::test_live_run_keeps_long_tool_args_and_literal_markup`
   failed about 12% of runs.** It counted every `W` in the rendered output, and
   the random short code's alphabet contains `W` (1 - (31/32)^4 ≈ 12%). Fixed by
