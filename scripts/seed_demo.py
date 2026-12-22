@@ -364,6 +364,24 @@ def seed(session: Session, *, now: datetime | None = None) -> bool:
     return True
 
 
+def policy_state_lines(policies: Sequence[Policy]) -> list[str]:
+    """What the table holds, read back after seeding.
+
+    Seeding inserts only the rows the table lacks, so it cannot vouch for the
+    rest: a NEVER, or a row added by hand, may have changed any of them.
+    """
+    auto = [
+        row.tool_pattern for row in policies if row.action == PolicyAction.AUTO_APPROVE
+    ]
+    gated = [
+        f"{row.tool_pattern} ({row.action})" for row in policies if row.relay_gated
+    ]
+    return [
+        f"       auto_approve rows: {', '.join(auto) or 'none'}\n",
+        f"       relay_gated rows: {', '.join(gated) or 'none'}\n",
+    ]
+
+
 def run_seed(*, stdout: TextIO | None = None) -> int:
     out = sys.stdout if stdout is None else stdout
     if not os.environ.get("DATABASE_URL"):
@@ -379,13 +397,15 @@ def run_seed(*, stdout: TextIO | None = None) -> int:
         with factory() as session:
             inserted = seed(session)
             history = history_for_tool(session, HISTORY_TOOL_NAME)
+            policies = list(
+                session.scalars(select(Policy).order_by(Policy.tool_pattern))
+            )
     except Exception as exc:
         out.write(f"RED    Postgres unreachable: {exc}\n")
         return 1
     verb = "seeded" if inserted else "already present"
-    out.write(
-        f"GREEN  policies {verb} (no auto_approve rows; relay_gated is escalate)\n"
-    )
+    out.write(f"GREEN  policies {verb}; the table holds {len(policies)} rows\n")
+    out.writelines(policy_state_lines(policies))
     out.write(
         f"GREEN  search_decision_history({HISTORY_TOOL_NAME!r}) "
         f"-> {len(history)} prior decisions\n"

@@ -10,7 +10,7 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import TextIO, cast
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -32,6 +32,8 @@ WARDEN_UNAVAILABLE = (
     "ANTHROPIC_API_KEY is missing; Warden unavailable, human path still works"
 )
 BOOT_WAIT_S = 3.0
+POLICY_WRITE_LOCK_TIMEOUT_MS = 100
+POLICY_WRITE_STATEMENT_TIMEOUT_MS = 250
 _TOKEN_NAMES = ("AIRGAP_AGENT_TOKEN", "AIRGAP_UI_TOKEN", "AIRGAP_UI_RO_TOKEN")
 _ORIGIN = "http://127.0.0.1:3000"
 
@@ -132,6 +134,9 @@ def load_demo_state(session: Session) -> tuple[list[PolicyRule], RequestStore]:
 
 def policy_writer(
     factory: sessionmaker[Session],
+    *,
+    lock_timeout_ms: int = POLICY_WRITE_LOCK_TIMEOUT_MS,
+    statement_timeout_ms: int = POLICY_WRITE_STATEMENT_TIMEOUT_MS,
 ) -> Callable[[PolicyRule, str], None]:
     """Write a policy row's action through to Postgres, one statement per row.
 
@@ -143,7 +148,20 @@ def policy_writer(
     `relay_gated` row edited since. A missing row is inserted whole. One
     `INSERT ... ON CONFLICT` decides which, so a row written between a read
     and a write cannot make the statement fail.
+
+    The broker calls this on its event loop, inside the NEVER press and
+    before the disarm is sent. Without a timeout, a row lock held by any other
+    session froze the loop there: no disarm, no ticks, no lease renewal. Both
+    timeouts are local to the write's own transaction; a write they cancel
+    raises, and the broker retries it.
     """
+    timeouts = text(
+        "SELECT set_config('lock_timeout', :lock_timeout, true), "
+        "set_config('statement_timeout', :statement_timeout, true)"
+    ).bindparams(
+        lock_timeout=f"{lock_timeout_ms}ms",
+        statement_timeout=f"{statement_timeout_ms}ms",
+    )
 
     def write(rule: PolicyRule, updated_by: str) -> None:
         stmt = insert(Policy).values(
@@ -156,6 +174,7 @@ def policy_writer(
             updated_by=updated_by,
         )
         with factory() as session, session.begin():
+            session.execute(timeouts)
             session.execute(
                 stmt.on_conflict_do_update(
                     index_elements=[Policy.tool_pattern],

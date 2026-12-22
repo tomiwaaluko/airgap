@@ -71,6 +71,7 @@ SHORT_CODE_LEN = 4
 MAX_TOOL_ARGS_DEPTH = 32
 MAX_RECORD_BYTES = 64 * 1024
 MAX_BODY_BYTES = 4 * MAX_RECORD_BYTES
+MAX_TOOL_PATTERN_BYTES = 1024
 SMALLINT_MIN = -32_768
 SMALLINT_MAX = 32_767
 POLICY_WRITE_RETRY_S = 5.0
@@ -226,6 +227,22 @@ class ApprovalIn(BaseModel):
     @classmethod
     def _plain_text(cls, value: str) -> str:
         return _check_text(value)
+
+    @field_validator("tool_name")
+    @classmethod
+    def _blockable_name(cls, value: str) -> str:
+        """A NEVER on this tool must be storable, or it is lost on restart.
+
+        `policies.tool_pattern` is the primary key, and PostgreSQL refuses a
+        btree entry over 2704 bytes. A few KB of incompressible `tool_name`
+        made the NEVER row unstorable: the block held in memory only, and
+        after a restart the tool was back on its stored row, auto_approve
+        included. The bound counts the escaped pattern NEVER writes, in UTF-8,
+        so it holds for every name, and sits far below the index limit.
+        """
+        if len(literal_pattern(value).encode("utf-8")) > MAX_TOOL_PATTERN_BYTES:
+            raise ValueError("tool_name is too large to record as a policy pattern")
+        return value
 
     @field_validator("tool_args")
     @classmethod
@@ -419,7 +436,7 @@ class Broker:
         await self._expire_due()
         await self._try_arm_next()
         if self._unwritten_blocks and self._clock() >= self._block_write_retry_at:
-            self._write_blocks_through()
+            self._write_blocks(list(self._unwritten_blocks))
 
     async def on_event(self, ev: Event) -> None:
         if isinstance(ev, BootEvent):
@@ -664,8 +681,10 @@ class Broker:
                 return
             if self._clock() < self._hold_arm_until:
                 return
-            self._resolve_blocked_queue()
-            while self._queue:
+            while True:
+                self._resolve_blocked_queue()
+                if not self._queue:
+                    return
                 request_id = self._queue[0]
                 row = self.store.get(request_id)
                 if row is None or row.verdict is not None:
@@ -899,9 +918,11 @@ class Broker:
 
         A request queued before NEVER, or before an edit to `block`, kept its
         place and armed after the dead time, so an APPROVE press on it
-        approved the tool the human had refused. A refusal whose audit fails
-        still releases its caller (F8) and is logged rather than raised: this
-        runs inside a press and an HTTP edit, neither of which it may abort.
+        approved the tool the human had refused. It runs inside a NEVER press
+        and before every arm, never in an HTTP handler: spec/03 lets no HTTP
+        surface resolve a request, so an edit is only seen at the next arm. A
+        refusal whose audit fails still releases its caller (F8) and is
+        logged rather than raised, so it cannot abort the press or the arm.
         """
         for request_id in list(self._queue):
             row = self.store.get(request_id)
@@ -964,29 +985,53 @@ class Broker:
         return _as_rule(blocked)
 
     def _persist_block(self, rule: PolicyRule) -> None:
+        """Store only this press's block here; `pump` retries the others.
+
+        The press waits on this write before its disarm is sent, so it must
+        not also wait on every older block the store has refused.
+        """
         if self._on_policy_write is None:
             return
         self._unwritten_blocks[rule.tool_pattern] = rule
-        self._write_blocks_through()
+        self._write_blocks([rule.tool_pattern])
 
-    def _write_blocks_through(self) -> None:
+    def _write_blocks(self, patterns: Sequence[str]) -> None:
         """Retry every NEVER the store has not yet taken, until it does.
 
         Logged once and dropped, a refused write left the block in memory
-        only, and the next restart quietly revived the tool. The block already
-        holds in the running broker, so a retry only has to make it survive.
+        only, and the next restart quietly revived the tool. Stopping at the
+        first refusal let one block the store can never take keep every
+        later one from being stored at all. The block already holds in the
+        running broker, so a retry only has to make it survive. spec/03 fixes
+        the `/health` body, so the log is where an unstored block shows.
         """
         write = self._on_policy_write
         if write is None:
             return
-        for pattern, rule in list(self._unwritten_blocks.items()):
+        failed = False
+        for pattern in patterns:
+            rule = self._unwritten_blocks.get(pattern)
+            if rule is None:
+                continue
             try:
                 write(rule, "system")
             except Exception:
-                _log.exception("NEVER block for %r is not stored yet", pattern)
-                self._block_write_retry_at = self._clock() + POLICY_WRITE_RETRY_S
-                return
+                failed = True
+                _log.exception(
+                    "NEVER block for %r is not stored: it holds in this broker "
+                    "but a restart would lose it; retrying every %.0f s",
+                    pattern,
+                    POLICY_WRITE_RETRY_S,
+                )
+                continue
             del self._unwritten_blocks[pattern]
+        if failed:
+            self._block_write_retry_at = self._clock() + POLICY_WRITE_RETRY_S
+            _log.error(
+                "%d NEVER block(s) not stored and lost on restart: %s",
+                len(self._unwritten_blocks),
+                ", ".join(repr(pattern) for pattern in self._unwritten_blocks),
+            )
 
     def pending_payload(self) -> dict[str, object]:
         armed_row = self.store.get(self._armed_id) if self._armed_id else None
@@ -1052,10 +1097,8 @@ class Broker:
         for index, row in enumerate(self._policies):
             if row.tool_pattern == pattern:
                 self._policies[index] = replacement
-                break
-        else:
-            self._policies.append(replacement)
-        self._resolve_blocked_queue()
+                return
+        self._policies.append(replacement)
 
     def audit_payload(self) -> dict[str, object]:
         return {

@@ -38,6 +38,7 @@ from airgap.broker import (
     MAX_BODY_BYTES,
     MAX_RECORD_BYTES,
     MAX_TOOL_ARGS_DEPTH,
+    MAX_TOOL_PATTERN_BYTES,
     ApprovalIn,
     PolicyUpdate,
     RequestStore,
@@ -2911,8 +2912,35 @@ NEVER_CASES: dict[str, NeverCase] = {
             _rule(PolicyAction.AUTO_APPROVE, pattern="db.*"),
         ),
         pressed="db.drop_*",
-        probes=("db.drop_table", "db.drop_*"),
+        probes=("db.drop_*",),
         after=PolicyAction.BLOCK,
+    ),
+    "literal_glob_tool_name_leaves_the_names_it_would_glob": NeverCase(
+        policies=(
+            *_demo_seed_policies(),
+            _rule(PolicyAction.AUTO_APPROVE, pattern="db.*"),
+        ),
+        pressed="db.drop_*",
+        probes=("db.drop_table",),
+        after=PolicyAction.ESCALATE,
+    ),
+    "a_tool_named_star_blocks_only_itself": NeverCase(
+        policies=(_rule(PolicyAction.ESCALATE, pattern="*"),),
+        pressed="*",
+        probes=("*",),
+        after=PolicyAction.BLOCK,
+    ),
+    "a_tool_named_star_leaves_every_other_tool": NeverCase(
+        policies=(_rule(PolicyAction.ESCALATE, pattern="*"),),
+        pressed="*",
+        probes=("db.read", "file.write"),
+        after=PolicyAction.ESCALATE,
+    ),
+    "a_question_mark_in_the_tool_name_leaves_its_neighbours": NeverCase(
+        policies=(_rule(PolicyAction.ESCALATE, pattern="x*"),),
+        pressed="x?",
+        probes=("xa",),
+        after=PolicyAction.ESCALATE,
     ),
     "empty_policy_table": NeverCase(
         policies=(),
@@ -3314,6 +3342,53 @@ async def _failed_never_write_retried() -> None:
     assert harness.supervisor.healthy is True
 
 
+def test_a_never_the_store_always_refuses_cannot_stop_later_nevers_persisting() -> None:
+    _run(_stuck_never_write_does_not_starve_others())
+
+
+async def _stuck_never_write_does_not_starve_others() -> None:
+    """One unstorable NEVER returned from the retry loop before any later one.
+
+    Every later NEVER then stayed in memory only, and after a restart those
+    tools were back on their stored rows, auto_approve included.
+    """
+    attempts: list[str] = []
+
+    def write(rule: PolicyRule, updated_by: str) -> None:
+        attempts.append(rule.tool_pattern)
+        if rule.tool_pattern == "db.drop_table":
+            raise RuntimeError("index row size exceeds btree version 4 maximum")
+
+    harness = _harness(
+        policies=(_rule(PolicyAction.ESCALATE, pattern="*"),),
+        on_policy_write=write,
+    )
+    async with _client(harness) as client:
+        await _startup(harness)
+        await _press_never(harness, client, "db.drop_table")
+        await _press_never(harness, client, "file.delete")
+        assert attempts.count("file.delete") == 1, attempts
+
+        for _ in range(12):
+            await _keep_link_and_pump(harness, 1.0)
+        await _press_never(harness, client, "mail.send")
+
+        for tool_name in ("db.drop_table", "file.delete", "mail.send"):
+            body = (
+                await _post_approval(
+                    client, harness.agent, {**AGENT_BODY, "tool_name": tool_name}
+                )
+            ).json()
+            assert (body["verdict"], body["decided_by"]) == (
+                Verdict.DENIED,
+                DecidedBy.POLICY,
+            ), tool_name
+    assert attempts.count("file.delete") == 1, attempts
+    assert attempts.count("mail.send") == 1, attempts
+    assert attempts.count("db.drop_table") >= 3, attempts
+    assert harness.supervisor.healthy is True
+
+
 def test_never_records_the_verdict_before_the_write_through_runs() -> None:
     _run(_never_verdict_before_write())
 
@@ -3475,12 +3550,21 @@ async def _queued_duplicate_refused_without_audit() -> None:
     assert harness.supervisor.healthy is True
 
 
-def test_a_queued_request_is_refused_when_a_policy_edit_blocks_its_tool() -> None:
-    _run(_queued_request_refused_by_put())
+def test_a_queued_request_blocked_by_a_policy_edit_never_arms_and_is_released() -> None:
+    _run(_queued_request_blocked_by_put())
 
 
-async def _queued_request_refused_by_put() -> None:
-    harness = _harness(policies=(_rule(PolicyAction.ESCALATE, pattern="db.*"),))
+async def _queued_request_blocked_by_put() -> None:
+    """spec/03: no HTTP surface resolves a request, for any `decided_by`.
+
+    The PUT handler refused queued requests itself, so a `ui`-scope HTTP call
+    produced a verdict. The edit now only changes the table; the check the
+    arming loop runs before each arm refuses the request, in-process, before
+    it can reach the device, and its caller is still released.
+    """
+    harness = _harness(
+        policies=(_rule(PolicyAction.ESCALATE, pattern="db.*"),), strict_audit=True
+    )
     first_body = {**AGENT_BODY, "tool_name": "file.write"}
     async with _client(harness) as client:
         await _startup(harness)
@@ -3490,6 +3574,8 @@ async def _queued_request_refused_by_put() -> None:
         first = await _wait_armed(harness, client)
         queued_task = asyncio.create_task(_post_approval(client, harness.agent))
         await _wait_for(lambda: harness.store.pending_count() == 2)
+        writes = len(harness.transport.writes)
+        audits = len(harness.audits)
 
         put = await _put_policy(
             client,
@@ -3498,14 +3584,52 @@ async def _queued_request_refused_by_put() -> None:
             {"action": "block", "min_dial": 10, "relay_gated": False},
         )
         assert put.status_code == 200
-        queued_body = (await asyncio.wait_for(queued_task, timeout=5)).json()
-        assert (queued_body["verdict"], queued_body["decided_by"]) == (
-            Verdict.DENIED,
-            DecidedBy.POLICY,
-        )
+        for _ in range(20):
+            await asyncio.sleep(0)
+        assert not queued_task.done(), "the PUT handler resolved a request"
+        assert harness.store.pending_count() == 2
+        assert harness.audits[audits:] == []
         assert harness.broker.armed_id == first["request_id"]
+
         await _human_deny(harness, str(first["request_id"]))
-        await asyncio.wait_for(first_task, timeout=5)
+        first_out = (await asyncio.wait_for(first_task, timeout=5)).json()
+        assert first_out["decided_by"] == DecidedBy.HUMAN
+        await _release_buttons(harness)
+        queued_body = (await asyncio.wait_for(queued_task, timeout=5)).json()
+        assert (
+            queued_body["verdict"],
+            queued_body["decided_by"],
+            queued_body["approved"],
+        ) == (Verdict.DENIED, DecidedBy.POLICY, False)
+        queued_events = [
+            (event, payload)
+            for event, request_id, payload in harness.audits
+            if request_id == queued_body["request_id"]
+        ]
+        assert queued_events[-2:] == [
+            (
+                AuditEvent.POLICY_OVERRIDE,
+                {"from": PolicyAction.ESCALATE.value, "to": PolicyAction.BLOCK.value},
+            ),
+            (
+                AuditEvent.RESOLVED,
+                {
+                    "verdict": Verdict.DENIED,
+                    "decided_by": DecidedBy.POLICY,
+                    "reason": "blocked by policy",
+                },
+            ),
+        ]
+        assert AuditEvent.ARMED not in [event for event, _ in queued_events]
+        assert not [
+            frame
+            for frame in _frames(harness.transport)[writes:]
+            if frame.get("req") == queued_body["request_id"]
+        ]
+        assert harness.broker.armed_id is None
+        assert harness.store.pending_count() == 0
+    assert _relay_close_frames(harness) == []
+    assert harness.supervisor.healthy is True
 
 
 def test_a_never_press_that_failed_to_record_cannot_make_a_later_deny_never() -> None:
@@ -3759,10 +3883,42 @@ def test_record_bound_counts_every_field_key_element_and_utf8_byte(
 
 
 @pytest.mark.parametrize("char", ["a", "\u00e9", "\U0001f600"])
-@pytest.mark.parametrize("field", ["tool_args", "justification", "tool_name", "actor"])
+@pytest.mark.parametrize("field", ["tool_args", "justification", "actor"])
 def test_largest_recordable_request_passes_the_boundary(field: str, char: str) -> None:
     record = _record_of(MAX_RECORD_BYTES, field=field, char=char)
     assert ApprovalIn.model_validate(record)
+
+
+def _tool_name_of(pattern_bytes: int, char: str) -> str:
+    """A tool name whose NEVER pattern is `pattern_bytes` long in UTF-8."""
+    width = len(literal_pattern(char).encode("utf-8"))
+    name = char * (pattern_bytes // width) + "a" * (pattern_bytes % width)
+    assert len(literal_pattern(name).encode("utf-8")) == pattern_bytes
+    return name
+
+
+@pytest.mark.parametrize("char", ["a", "\u00e9", "\U0001f600", "*", "["])
+def test_largest_blockable_tool_name_passes_the_boundary(char: str) -> None:
+    name = _tool_name_of(MAX_TOOL_PATTERN_BYTES, char)
+    assert ApprovalIn.model_validate({**AGENT_BODY, "tool_name": name})
+
+
+@pytest.mark.parametrize("char", ["a", "\u00e9", "\U0001f600", "*", "["])
+def test_a_tool_name_whose_never_row_cannot_be_stored_is_refused(char: str) -> None:
+    """`policies.tool_pattern` is a btree primary key, which PostgreSQL bounds.
+
+    A few KB of incompressible text in `tool_name` made the NEVER row for it
+    unstorable, so the block held only until the next restart. The bound is
+    on the escaped pattern NEVER writes, so `*` and `[` count three bytes.
+    """
+    name = _tool_name_of(MAX_TOOL_PATTERN_BYTES + 1, char)
+    with pytest.raises(ValueError, match="too large to record"):
+        ApprovalIn.model_validate({**AGENT_BODY, "tool_name": name})
+
+
+def test_the_tool_pattern_bound_sits_far_below_the_btree_limit() -> None:
+    """PostgreSQL refuses a btree entry over 2704 bytes; leave room for headers."""
+    assert MAX_TOOL_PATTERN_BYTES * 2 <= 2704
 
 
 def test_body_bound_counts_bytes_received_not_the_record() -> None:

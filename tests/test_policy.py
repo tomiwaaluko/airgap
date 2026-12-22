@@ -380,24 +380,61 @@ def test_any_matching_block_blocks_whatever_the_row_order(
     ("tool_name", "pattern"),
     [
         ("db.drop_table", "db.drop_table"),
-        ("db.drop_*", "db.drop_*"),
+        ("db.drop_*", "db.drop_[*]"),
+        ("*", "[*]"),
+        ("x?", "x[?]"),
+        ("?*[", "[?][*][[]"),
         ("x[y]", "x[[]y]"),
         ("a[!b]c", "a[[]!b]c"),
     ],
 )
-def test_literal_pattern_keeps_self_matching_names_and_escapes_the_rest(
+def test_literal_pattern_escapes_every_glob_metacharacter(
     tool_name: str, pattern: str
 ) -> None:
     assert literal_pattern(tool_name) == pattern
     assert matches_tool(literal_pattern(tool_name), tool_name)
 
 
+@pytest.mark.parametrize(
+    ("tool_name", "others"),
+    [
+        ("*", ("", "a", "db.drop_table", "**", "[*]")),
+        ("db.drop_*", ("db.drop_table", "db.drop_", "db.drop_**")),
+        ("x?", ("xa", "x", "x??", "x[?]")),
+        ("x[ab]", ("xa", "xb", "x[a]")),
+    ],
+)
+def test_a_glob_shaped_tool_name_blocks_only_itself(
+    tool_name: str, others: tuple[str, ...]
+) -> None:
+    """Kept as written, NEVER on a tool named `*` blocked every tool, durably."""
+    pattern = literal_pattern(tool_name)
+
+    assert matches_tool(pattern, tool_name)
+    for other in others:
+        assert not matches_tool(pattern, other), (tool_name, other)
+
+
 @given(tool_name=st.text(), other=st.text())
-def test_literal_pattern_always_matches_its_own_tool(
+def test_literal_pattern_matches_its_own_tool_and_no_other(
     tool_name: str, other: str
 ) -> None:
     pattern = literal_pattern(tool_name)
 
     assert matches_tool(pattern, tool_name)
-    if pattern != tool_name and other != tool_name:
+    if other != tool_name:
+        assert not matches_tool(pattern, other)
+
+
+@given(
+    tool_name=st.text(alphabet=st.sampled_from("*?[]!ab-^\\"), max_size=12),
+    other=st.text(alphabet=st.sampled_from("*?[]!ab-^\\"), max_size=12),
+)
+def test_literal_pattern_holds_on_metacharacter_dense_names(
+    tool_name: str, other: str
+) -> None:
+    pattern = literal_pattern(tool_name)
+
+    assert matches_tool(pattern, tool_name)
+    if other != tool_name:
         assert not matches_tool(pattern, other)
