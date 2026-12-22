@@ -34,6 +34,7 @@ from test_warden import (
 
 from airgap.broker import (
     BIND_HOST,
+    LCD_WINDOW_S,
     MAX_BODY_BYTES,
     MAX_RECORD_BYTES,
     MAX_TOOL_ARGS_DEPTH,
@@ -1327,6 +1328,100 @@ async def _auto_approve_crowding() -> None:
         _assert_armed_display(harness, armed)
         await _human_deny(harness, str(armed["request_id"]))
         await task
+
+
+class _HoldingTransport(AutoAckTransport):
+    """Pauses the matching command's ack until `release` is set."""
+
+    def __init__(self, hold_cmd: str, *, active: bool = True) -> None:
+        super().__init__()
+        self._hold_cmd = hold_cmd
+        self.active = active
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def write(self, frame: bytes) -> Ack:
+        payload = json.loads(frame.decode("ascii"))
+        if (
+            self.active
+            and payload.get("cmd") == self._hold_cmd
+            and not self.release.is_set()
+        ):
+            self.entered.set()
+            await self.release.wait()
+        return await super().write(frame)
+
+
+def test_auto_approve_lcd_in_flight_still_holds_arming_for_one_window() -> None:
+    _run(_auto_approve_lcd_in_flight_holds_arming())
+
+
+async def _auto_approve_lcd_in_flight_holds_arming() -> None:
+    transport = _HoldingTransport("lcd")
+    harness = _harness(
+        action="auto_approve",
+        risk_class="high",
+        policies=(
+            _rule(PolicyAction.ESCALATE, pattern="db.drop_*", min_dial=0),
+            _rule(PolicyAction.AUTO_APPROVE, pattern="file.read"),
+        ),
+        transport=transport,
+    )
+    async with _client(harness) as client:
+        await _startup(harness)
+        auto_task = asyncio.create_task(
+            _post_approval(client, harness.agent, AUTO_BODY)
+        )
+        await transport.entered.wait()
+
+        esc_task = asyncio.create_task(_post_approval(client, harness.agent))
+        await _wait_for(lambda: harness.store.pending_count() == 1)
+        await harness.broker.pump()
+        assert harness.broker.armed_id is None
+        assert "arm" not in _cmds(_frames(harness.transport))
+
+        transport.release.set()
+        auto_response = await asyncio.wait_for(auto_task, timeout=5)
+        assert (
+            auto_response.json()["verdict"],
+            auto_response.json()["decided_by"],
+        ) == (Verdict.APPROVED, DecidedBy.WARDEN_AUTO)
+
+        await harness.broker.pump()
+        assert harness.broker.armed_id is None
+        assert "arm" not in _cmds(_frames(harness.transport))
+
+        harness.clock.advance(LCD_WINDOW_S)
+        await harness.broker.on_event(_tick(t=1_200, btns=0))
+        await harness.broker.pump()
+        armed = await _wait_armed(harness, client)
+        _assert_armed_display(harness, armed)
+        await _human_deny(harness, str(armed["request_id"]))
+        await esc_task
+
+
+def test_auto_approve_lcd_ack_timeout_does_not_fail_approved_request_or_link() -> None:
+    _run(_auto_approve_lcd_ack_timeout())
+
+
+async def _auto_approve_lcd_ack_timeout() -> None:
+    harness = _harness(
+        action="auto_approve",
+        risk_class="low",
+        policies=(_rule(PolicyAction.AUTO_APPROVE, pattern="file.read"),),
+        transport=AckFailTransport("lcd"),
+    )
+    async with _client(harness) as client:
+        await _startup(harness)
+        response = await _post_approval(client, harness.agent, AUTO_BODY)
+    assert response.status_code == 200
+    body = response.json()
+    assert (body["verdict"], body["decided_by"]) == (
+        Verdict.APPROVED,
+        DecidedBy.WARDEN_AUTO,
+    )
+    assert harness.supervisor.healthy is True
+    assert _safe_state_payloads(harness) == []
 
 
 def test_policy_block_denies_without_arming() -> None:
@@ -2841,6 +2936,129 @@ async def _failed_never_write_still_blocks() -> None:
     assert (body["verdict"], body["decided_by"]) == (Verdict.DENIED, DecidedBy.POLICY)
     assert harness.supervisor.healthy is True
     assert AuditEvent.SAFE_STATE not in [event for event, _, _ in harness.audits]
+
+
+def test_never_blocks_before_releasing_caller_or_awaiting_disarm() -> None:
+    _run(_never_blocks_before_disarm_wait())
+
+
+async def _never_blocks_before_disarm_wait() -> None:
+    """An immediate retry while disarm is awaiting its ack must already see block."""
+    transport = _HoldingTransport("disarm", active=False)
+    warden = Warden(
+        ScriptedClient(
+            [
+                _text_message(_proposal_json("escalate")),
+                _text_message(_proposal_json("auto_approve")),
+            ]
+        ),
+        RecordingSession(),
+    )
+    written: list[tuple[PolicyRule, str]] = []
+    harness = _harness(
+        warden=warden,
+        policies=(_rule(PolicyAction.AUTO_APPROVE, pattern="file.read", min_dial=10),),
+        transport=transport,
+        on_policy_write=lambda rule, updated_by: written.append((rule, updated_by)),
+    )
+    async with _client(harness) as client:
+        await _startup(harness)
+        first_task = asyncio.create_task(
+            _post_approval(client, harness.agent, AUTO_BODY)
+        )
+        armed = await _wait_armed(harness, client)
+        transport.active = True
+        device_t = int(harness.clock.t * 1000) + 10_000
+        await harness.broker.on_event(_tick(t=device_t, btns=0, armed=True))
+        never_task = asyncio.create_task(
+            harness.broker.on_event(
+                ButtonEvent(
+                    which="never", req=str(armed["request_id"]), t=device_t + 50
+                )
+            )
+        )
+        await transport.entered.wait()
+        first_body = (await asyncio.wait_for(first_task, timeout=5)).json()
+        assert (first_body["verdict"], first_body["decided_by"]) == (
+            Verdict.DENIED,
+            DecidedBy.HUMAN,
+        )
+        assert not never_task.done()
+        assert len(written) == 1
+        assert written[0][0].action is PolicyAction.BLOCK
+
+        retry_body = (await _post_approval(client, harness.agent, AUTO_BODY)).json()
+        assert (retry_body["verdict"], retry_body["decided_by"]) == (
+            Verdict.DENIED,
+            DecidedBy.POLICY,
+        )
+        transport.release.set()
+        await asyncio.wait_for(never_task, timeout=5)
+
+
+class _DisarmTimeoutTransport(AutoAckTransport):
+    def __init__(self) -> None:
+        super().__init__()
+        self.fail_disarm = False
+
+    async def write(self, frame: bytes) -> Ack:
+        payload = json.loads(frame.decode("ascii"))
+        if self.fail_disarm and payload.get("cmd") == "disarm":
+            self.writes.append(frame)
+            raise AckTimeout(f"command {payload['id']} was not acknowledged")
+        return await super().write(frame)
+
+
+def test_never_still_blocks_and_persists_when_disarm_times_out() -> None:
+    _run(_never_persists_on_disarm_timeout())
+
+
+async def _never_persists_on_disarm_timeout() -> None:
+    transport = _DisarmTimeoutTransport()
+    warden = Warden(
+        ScriptedClient(
+            [
+                _text_message(_proposal_json("escalate")),
+                _text_message(_proposal_json("auto_approve")),
+            ]
+        ),
+        RecordingSession(),
+    )
+    written: list[tuple[PolicyRule, str]] = []
+    harness = _harness(
+        warden=warden,
+        policies=(_rule(PolicyAction.AUTO_APPROVE, pattern="db.*", min_dial=10),),
+        transport=transport,
+        on_policy_write=lambda rule, updated_by: written.append((rule, updated_by)),
+    )
+    async with _client(harness) as client:
+        await _startup(harness)
+        first_task = asyncio.create_task(_post_approval(client, harness.agent))
+        armed = await _wait_armed(harness, client)
+        transport.fail_disarm = True
+        with pytest.raises(AckTimeout):
+            await _human_deny(harness, str(armed["request_id"]), which="never")
+        first_body = (await asyncio.wait_for(first_task, timeout=5)).json()
+        assert (first_body["verdict"], first_body["decided_by"]) == (
+            Verdict.DENIED,
+            DecidedBy.HUMAN,
+        )
+        assert written == [
+            (
+                PolicyRule(
+                    tool_pattern="db.drop_table",
+                    min_dial=0,
+                    action=PolicyAction.BLOCK,
+                    relay_gated=False,
+                ),
+                "system",
+            )
+        ]
+        retry_body = (await _post_approval(client, harness.agent)).json()
+        assert (retry_body["verdict"], retry_body["decided_by"]) == (
+            Verdict.DENIED,
+            DecidedBy.POLICY,
+        )
 
 
 _NEVER_PATTERNS = (

@@ -328,6 +328,7 @@ class Broker:
         self._arm_lock = asyncio.Lock()
         self._started = False
         self._hold_arm_until = 0.0
+        self._never_requests: set[str] = set()
         self.audit_events: list[tuple[str, str | None, object]] = []
         self._install_supervisor_hooks()
 
@@ -363,6 +364,13 @@ class Broker:
         name = str(event)
         self.audit_events.append((name, request_id, payload))
         self._on_audit(name, request_id, payload)
+        if (
+            name == AuditEvent.BUTTON
+            and request_id is not None
+            and isinstance(payload, Mapping)
+            and payload.get("which") == "never"
+        ):
+            self._never_requests.add(request_id)
 
     async def startup(self) -> None:
         """Disarm, open the relay, and refuse any inherited pending rows."""
@@ -396,8 +404,6 @@ class Broker:
         if isinstance(ev, TickEvent):
             self._dial = ev.dial
         await self.supervisor.on_event(ev)
-        if isinstance(ev, ButtonEvent) and ev.which in {"deny", "never"}:
-            self._on_human_deny(ev)
 
     async def feed_line(self, line: bytes) -> None:
         decoded = await self.supervisor.ingest_line(line)
@@ -456,7 +462,7 @@ class Broker:
 
         Triage runs off the loop, and the dial or the policy table can tighten
         while it does. Resolving the Warden's already-narrowed action again
-        against the current dial and first matching rule keeps the stricter of
+        against the current dial and governing rule keeps the stricter of
         the two, because `resolve` can only narrow. In the safe state nothing can
         reach the device, so neither an auto-approve nor an escalation may
         proceed; both are refused as `link_lost`.
@@ -545,17 +551,31 @@ class Broker:
         another. Requests queued or still in triage count too: two such
         writes just before an arm spent spec/02 Rule 3's 2/s LCD budget and
         the arm's own LCD was dropped. Arming waits out one LCD window after
-        each write for the same reason.
+        each write for the same reason, held before awaiting the write so an
+        incoming request cannot arm during the ack wait.
         """
-        if self._armed_id is not None or self.store.pending():
+        if (
+            not self.supervisor.healthy
+            or self._armed_id is not None
+            or self.store.pending()
+        ):
             return
-        await self.supervisor.send(
-            LcdCommand(
-                id=self._ids.next(),
-                l1=row.tool_name,
-                l2="",
+        self._hold_arm_until = max(self._hold_arm_until, self._clock() + LCD_WINDOW_S)
+        try:
+            await self.supervisor.send(
+                LcdCommand(
+                    id=self._ids.next(),
+                    l1=row.tool_name,
+                    l2="",
+                )
             )
-        )
+        except TimeoutError, SupervisorRejection, OSError:
+            _log.warning(
+                "auto-approve LCD display skipped for %s",
+                row.id,
+                exc_info=True,
+            )
+            return
         self._hold_arm_until = max(self._hold_arm_until, self._clock() + LCD_WINDOW_S)
 
     async def _run_triage(self, row: StoredRequest) -> TriageResult:
@@ -697,25 +717,20 @@ class Broker:
             with suppress(SupervisorRejection):
                 await self.supervisor.send(DisarmCommand(id=self._ids.next()))
 
-    def _on_human_deny(self, ev: ButtonEvent) -> None:
-        """Never-block is policy; Supervisor already minted the human verdict."""
-        if ev.which != "never" or ev.req is None:
-            return
-        row = self.store.get(ev.req)
-        if (
-            row is None
-            or row.verdict != Verdict.DENIED
-            or row.decided_by != DecidedBy.HUMAN
-        ):
-            return
-        self._block_tool(row.tool_name)
-
     def _apply_supervisor_resolve(
         self, request_id: str, verdict: str, decided_by: str
     ) -> None:
         row = self.store.get(request_id)
         if row is None or row.verdict is not None:
+            self._never_requests.discard(request_id)
             return
+        if (
+            verdict == Verdict.DENIED
+            and decided_by == DecidedBy.HUMAN
+            and request_id in self._never_requests
+        ):
+            self._never_requests.discard(request_id)
+            self._block_tool(row.tool_name)
         reason = "approved" if verdict == Verdict.APPROVED else str(verdict)
         self._finalize(row, verdict, decided_by, reason, audit=False)
 
@@ -773,6 +788,7 @@ class Broker:
         row.decided_by = str(decided_by)
         row.reason = reason
         row.latency_ms = max(0, int((now - row.created_at) * 1000))
+        self._never_requests.discard(row.id)
         if self._armed_id == row.id:
             self._armed_id = None
         if row.id in self._queue:

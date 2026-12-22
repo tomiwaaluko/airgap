@@ -20,7 +20,7 @@ logic of `supervisor.py` was changed.
 |---|---|---|---|
 | E-1 | Keep what the code does: record the human's approval, release the agent, then close the relay. Fix the one table in spec/02 that lists the close first. | spec/02, spec/03, DESIGN D8b | A test that pins the current order |
 | E-2 | Add one audit event, `policy_changed`, written before any policy edit takes effect. Store dashboard edits in the database only together with that audit row. | spec/05, spec/03 | None. The event name must exist in spec/05 before `vocab.py` can carry it |
-| E-3 | When several policy rows match a tool, the strictest decides, so a block, NEVER included, always wins. The full rule needs one decision from you on the relay (below). | spec/05 | The "a matching block always wins" half, and NEVER rows that match only the pressed tool |
+| E-3 | When several policy rows match a tool, the strictest decides, so a block, NEVER included, always wins. The full rule needs one decision from you on the relay (below). | spec/05 | The "a matching block always wins" half, and NEVER rows that escape non-self-matching metacharacters (`x[y]`) |
 | E-4 | A device reset is a denial: verdict `denied`, reason `device_reset`, decided by `system`. Reword the two sentences that say otherwise. | spec/00, spec/03, AGENTS.md | None. The code already does this |
 | I-9 | An auto-approval never changes the LCD while any request is waiting for a human, and arming waits one second after an auto-approval's LCD write. | DESIGN §9 (clarification) | Yes |
 | L-1 | Keep the request size and depth bounds as they are and write them into spec/03. Every refusal reaches the agent as a `DENIED:` text, never as an error. | spec/03 | The MCP refusal mapping |
@@ -318,14 +318,14 @@ narrows).**
 
 - `airgap.policy.governing_rule` (`src/airgap/policy.py:46`): a matching
   `block` row governs wherever it sits; otherwise the first match. The broker
-  (`Broker._current_rule`, `broker.py:802`), the Warden (`_find_rule`,
+  (`Broker._current_rule`, `broker.py:818`), the Warden (`_find_rule`,
   `warden.py:314`) and the demo loader use it, so the Warden's snapshot and
   the broker's re-resolution agree.
 - `airgap.policy.literal_pattern` (`policy.py:33`): a NEVER row's pattern
   matches the pressed name. A name that already matches itself, such as a
   literal `db.drop_*`, is kept as written, so the in-place edit of that row
   still happens.
-- Tests: `tests/test_policy.py:289-400`, including Hypothesis properties that
+- Tests: `tests/test_policy.py:289-403`, including Hypothesis properties that
   `governing_rule` is never more permissive than first match, and that any
   matching block blocks for every row order, Warden verdict and dial.
   `tests/test_broker.py` NEVER cases now expect `block` behind a broader
@@ -355,7 +355,7 @@ Tickets to reopen: AIR-11 (resolver), AIR-12 (Warden `check_policy`), AIR-9
  
  Postgres. SQLAlchemy 2.x declarative models in `src/airgap/models.py`, Alembic
  migrations in `migrations/`. SQLite is acceptable for local tests only; nothing
-@@ -100,6 +105,19 @@
+@@ -100,6 +105,20 @@
  tools must not be given `auto_approve`; this is a convention in v1, not an
  enforced constraint, and is tracked as `DESIGN.md` §12 R8.
  
@@ -368,9 +368,10 @@ Tickets to reopen: AIR-11 (resolver), AIR-12 (Warden `check_policy`), AIR-9
 +column, and nothing may depend on the order rows are stored or returned in.
 +
 +A NEVER press writes a `block` row whose `tool_pattern` matches the pressed
-+tool name and no other: a name containing `*`, `?` or `[` is written with
-+each of those as a one-character set (`x[y]` becomes `x[[]y]`). A name that
-+already matches itself is written as it is.
++tool name: a name that fails to match itself as a glob (`x[y]`) is written
++with each `*`, `?` or `[` as a one-character set (`x[[]y]`), so it matches
++only that tool, while a name that already matches itself (such as `db.drop_*`)
++is written as it is so an existing matching row edits in place.
 +
  Policy rows are evaluated **after** the Warden and can only narrow its proposal.
  The resolution table:
@@ -516,7 +517,7 @@ than the one a press would approve. The 1 s hold can delay an arm, and so
 NF1's 500 ms target, only when an auto-approval wrote the LCD while nothing
 else was pending.
 
-**Implemented here.** `Broker._show_auto_approved` (`broker.py:539`),
+**Implemented here.** `Broker._show_auto_approved` (`broker.py:545`),
 `LCD_WINDOW_S = 1.0` (`broker.py:69`). Tests in `tests/test_broker.py`:
 `test_auto_approve_never_repaints_the_lcd_of_an_armed_request`,
 `..._while_a_request_is_queued`, and
@@ -566,8 +567,8 @@ contract-consistent).**
 verbatim in `jsonb`. No size or depth bound is stated.
 
 **What the code does.** `MAX_TOOL_ARGS_DEPTH = 32`, `MAX_RECORD_BYTES = 64 KiB`,
-`MAX_BODY_BYTES = 256 KiB` (`broker.py:70-72`), enforced by `ApprovalIn`
-(`:161-253`) and the `_BodyLimit` middleware (`:1088-1143`). Commits
+`MAX_BODY_BYTES = 256 KiB` (`broker.py:71-73`), enforced by `ApprovalIn`
+(`:210-255`) and the `_BodyLimit` middleware (`:1119-1163`). Commits
 `d08b065`, `9671d26` and `c43ad14` record why: each bound sits below a reader
 that otherwise faulted, and a fault was a Rule 5 trip that released every
 pending request as `link_lost`. Separately, `mcp_server.py:155` called
@@ -655,7 +656,7 @@ loop that Rule 5 invites all quietly revive every class a human rejected.
 **Implemented here (consistent with Q1 and the spec/05 table as written).**
 
 - `Broker(..., on_policy_write=...)` and `create_app(..., on_policy_write=...)`
-  (`broker.py:291,1239`). `_block_tool` (`broker.py:835`) applies the block in
+  (`broker.py:291,1255`). `_block_tool` (`broker.py:851`) applies the block in
   memory first, then calls the hook. A failing write is logged and the block
   holds until restart; nothing the store does can delay or undo it.
 - `scripts/run_broker.py:132` `policy_writer(factory)`: one transaction per
