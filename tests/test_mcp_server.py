@@ -11,6 +11,7 @@ from typing import Any, cast
 import httpx
 import mcp
 from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 from httpx import ASGITransport, AsyncClient
 from mcp import Client, ClientSession
 from mcp.server.mcpserver import MCPServer
@@ -24,7 +25,7 @@ from test_broker import (
     _wait_for,
 )
 
-from airgap.broker import ApprovalIn
+from airgap.broker import MAX_BODY_BYTES, RATE_LIMIT, ApprovalIn
 from airgap.mcp_server import (
     TOOL_DESCRIPTION,
     create_server,
@@ -256,6 +257,67 @@ async def _system_verdicts_are_denied() -> None:
         text = _text(result)
         assert text.startswith("DENIED:")
         assert verdict in text
+
+
+def test_rate_limited_call_is_a_denied_text_block_not_an_error() -> None:
+    _run(_rate_limited_call_is_denied())
+
+
+async def _rate_limited_call_is_denied() -> None:
+    """spec/03 returns one text block; a raised 429 read as a retryable fault."""
+    harness = _harness(
+        action="auto_approve",
+        risk_class="low",
+        policies=(_rule(PolicyAction.AUTO_APPROVE),),
+    )
+    async with _mcp_against_broker(harness) as client:
+        for _ in range(RATE_LIMIT):
+            result = await client.call_tool("request_approval", TOOL_ARGS)
+            assert _text(result).startswith("APPROVED: ")
+        result = await client.call_tool("request_approval", TOOL_ARGS)
+    assert result.is_error is False
+    assert _text(result) == "DENIED: rate limited"
+    assert harness.supervisor.healthy is True
+
+
+def test_oversized_call_is_a_denied_text_block_not_an_error() -> None:
+    _run(_oversized_call_is_denied())
+
+
+async def _oversized_call_is_denied() -> None:
+    harness = _harness()
+    arguments = {**TOOL_ARGS, "justification": "x" * (MAX_BODY_BYTES + 1)}
+    async with _mcp_against_broker(harness) as client:
+        result = await client.call_tool("request_approval", arguments)
+    assert result.is_error is False
+    assert _text(result) == "DENIED: invalid request: too large to record"
+    assert harness.store.pending_count() == 0
+    assert harness.supervisor.healthy is True
+
+
+def test_any_other_broker_refusal_is_a_denied_text_block() -> None:
+    _run(_other_refusals_are_denied())
+
+
+def _refusing_broker(status: int) -> FastAPI:
+    app = FastAPI()
+
+    @app.post("/request_approval")
+    async def refuse() -> JSONResponse:
+        return JSONResponse({"detail": "refused"}, status_code=status)
+
+    return app
+
+
+async def _other_refusals_are_denied() -> None:
+    for status in (401, 403, 500, 503):
+        app = _refusing_broker(status)
+        async with _mcp_against_http(app, agent_token="agent-token") as client:
+            result = await client.call_tool("request_approval", TOOL_ARGS)
+        assert result.is_error is False, status
+        assert _text(result) == (
+            f"DENIED: broker refused the request (HTTP {status})"
+        ), status
 
 
 def test_call_holds_until_broker_event_then_returns() -> None:

@@ -1,12 +1,19 @@
 """Deterministic policy resolution tests."""
 
+from collections.abc import Sequence
 from typing import cast
 
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from airgap.policy import PolicyRule, matches_tool, resolve
+from airgap.policy import (
+    PolicyRule,
+    governing_rule,
+    literal_pattern,
+    matches_tool,
+    resolve,
+)
 from airgap.vocab import PolicyAction
 
 
@@ -259,3 +266,138 @@ def test_turning_dial_up_never_makes_outcome_more_permissive(
     higher_result = resolve(warden_verdict, policy, higher_dial)
 
     assert ACTION_RANK[higher_result] <= ACTION_RANK[lower_result]
+
+
+def _row(
+    pattern: str, action: PolicyAction, *, relay_gated: bool = False
+) -> PolicyRule:
+    return PolicyRule(
+        tool_pattern=pattern,
+        min_dial=10,
+        action=action,
+        relay_gated=relay_gated,
+    )
+
+
+def _first_match(tool_name: str, rules: Sequence[PolicyRule]) -> PolicyRule | None:
+    return next(
+        (rule for rule in rules if matches_tool(rule.tool_pattern, tool_name)), None
+    )
+
+
+@pytest.mark.parametrize("ahead", tuple(PolicyAction))
+def test_a_block_behind_a_broader_row_governs(ahead: PolicyAction) -> None:
+    """E-3: an earlier broader row used to shadow a NEVER block for the tool."""
+    block = _row("db.drop_table", PolicyAction.BLOCK)
+    rules = (_row("db.*", ahead, relay_gated=True), block)
+
+    rule = governing_rule("db.drop_table", rules)
+
+    assert rule == (rules[0] if ahead is PolicyAction.BLOCK else block)
+    for warden_verdict in PolicyAction:
+        for dial in (0, 10):
+            assert resolve(warden_verdict, rule, dial) is PolicyAction.BLOCK
+
+
+def test_without_a_matching_block_the_first_match_still_governs() -> None:
+    rules = (
+        _row("db.read", PolicyAction.BLOCK),
+        _row("db.*", PolicyAction.ESCALATE),
+        _row("db.drop_*", PolicyAction.AUTO_APPROVE, relay_gated=True),
+    )
+
+    assert governing_rule("db.drop_table", rules) == rules[1]
+
+
+def test_no_matching_row_governs_nothing() -> None:
+    rules = (_row("db.*", PolicyAction.BLOCK),)
+
+    assert governing_rule("file.read", rules) is None
+    assert governing_rule("DB.drop_table", rules) is None
+
+
+GLOB_PATTERNS = st.sampled_from(
+    ("*", "db.*", "db.drop_*", "db.drop_table", "x[y]", "?*", "lamp.*", "lamp.on")
+)
+GLOB_TOOLS = st.sampled_from(
+    ("db.drop_table", "db.drop_*", "db.read", "x[y]", "xy", "lamp.on", "lamp.off")
+)
+GLOB_RULES = st.builds(
+    PolicyRule,
+    tool_pattern=GLOB_PATTERNS,
+    min_dial=st.integers(min_value=0, max_value=11),
+    action=POLICY_ACTIONS,
+    relay_gated=st.booleans(),
+)
+
+
+@given(
+    rules=st.lists(GLOB_RULES, max_size=6),
+    tool_name=GLOB_TOOLS,
+    warden_verdict=POLICY_ACTIONS,
+    dial=st.integers(min_value=0, max_value=11),
+)
+def test_governing_rule_is_never_more_permissive_than_the_first_match(
+    rules: list[PolicyRule],
+    tool_name: str,
+    warden_verdict: PolicyAction,
+    dial: int,
+) -> None:
+    governed = resolve(warden_verdict, governing_rule(tool_name, rules), dial)
+    first = resolve(warden_verdict, _first_match(tool_name, rules), dial)
+
+    assert ACTION_RANK[governed] <= ACTION_RANK[first]
+
+
+@given(
+    rules=st.lists(GLOB_RULES, min_size=1, max_size=6),
+    tool_name=GLOB_TOOLS,
+    warden_verdict=POLICY_ACTIONS,
+    dial=st.integers(min_value=0, max_value=11),
+    data=st.data(),
+)
+def test_any_matching_block_blocks_whatever_the_row_order(
+    rules: list[PolicyRule],
+    tool_name: str,
+    warden_verdict: PolicyAction,
+    dial: int,
+    data: st.DataObject,
+) -> None:
+    blocked = any(
+        rule.action is PolicyAction.BLOCK and matches_tool(rule.tool_pattern, tool_name)
+        for rule in rules
+    )
+    shuffled = data.draw(st.permutations(rules))
+
+    for order in (rules, shuffled):
+        result = resolve(warden_verdict, governing_rule(tool_name, order), dial)
+        assert (result is PolicyAction.BLOCK) is (
+            blocked or warden_verdict is PolicyAction.BLOCK
+        )
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "pattern"),
+    [
+        ("db.drop_table", "db.drop_table"),
+        ("db.drop_*", "db.drop_*"),
+        ("x[y]", "x[[]y]"),
+        ("a[!b]c", "a[[]!b]c"),
+    ],
+)
+def test_literal_pattern_keeps_self_matching_names_and_escapes_the_rest(
+    tool_name: str, pattern: str
+) -> None:
+    assert literal_pattern(tool_name) == pattern
+    assert matches_tool(literal_pattern(tool_name), tool_name)
+
+
+@given(tool_name=st.text(), other=st.text())
+def test_literal_pattern_always_matches_its_own_tool(
+    tool_name: str, other: str
+) -> None:
+    pattern = literal_pattern(tool_name)
+
+    assert matches_tool(pattern, tool_name)
+    if pattern != tool_name and other != tool_name:
+        assert not matches_tool(pattern, other)

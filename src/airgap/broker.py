@@ -28,7 +28,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from airgap.policy import PolicyRule, matches_tool, resolve
+from airgap.policy import PolicyRule, governing_rule, literal_pattern, resolve
 from airgap.protocol import (
     ArmCommand,
     BootEvent,
@@ -66,6 +66,7 @@ DEFAULT_EXPIRY_S = 30 * 60
 RATE_LIMIT = 6
 RATE_WINDOW_S = 60.0
 ARM_DEAD_TIME_S = 2.0
+LCD_WINDOW_S = 1.0
 SHORT_CODE_LEN = 4
 MAX_TOOL_ARGS_DEPTH = 32
 MAX_RECORD_BYTES = 64 * 1024
@@ -287,6 +288,7 @@ class Broker:
         csrf_secret: str | None = None,
         tokens: Mapping[str, str] | None = None,
         triage_executor: Executor | None = None,
+        on_policy_write: Callable[[PolicyRule, str], None] | None = None,
     ) -> None:
         self.supervisor = supervisor
         self._warden = warden
@@ -295,6 +297,7 @@ class Broker:
             max_workers=1, thread_name_prefix="airgap-warden"
         )
         self._on_audit = on_audit
+        self._on_policy_write = on_policy_write
         self._clock = clock
         self._dial = dial
         self._origin_allowlist = tuple(origin_allowlist)
@@ -520,13 +523,7 @@ class Broker:
                 reasoning,
                 audit=True,
             )
-            await self.supervisor.send(
-                LcdCommand(
-                    id=self._ids.next(),
-                    l1=row.tool_name,
-                    l2="",
-                )
-            )
+            await self._show_auto_approved(row)
             return _approval_out(row)
 
         self.supervisor.track_pending(row.id)
@@ -538,6 +535,28 @@ class Broker:
             await self.fail_safe("arming raised")
         await row.event.wait()
         return _approval_out(row)
+
+    async def _show_auto_approved(self, row: StoredRequest) -> None:
+        """LCD only, and only while no request waits on a human (I-9).
+
+        Written over an armed request, the auto-approved tool's name replaced
+        the short code or action the human was being asked about while the
+        flag stayed up, so a press bound to one request while the LCD named
+        another. Requests queued or still in triage count too: two such
+        writes just before an arm spent spec/02 Rule 3's 2/s LCD budget and
+        the arm's own LCD was dropped. Arming waits out one LCD window after
+        each write for the same reason.
+        """
+        if self._armed_id is not None or self.store.pending():
+            return
+        await self.supervisor.send(
+            LcdCommand(
+                id=self._ids.next(),
+                l1=row.tool_name,
+                l2="",
+            )
+        )
+        self._hold_arm_until = max(self._hold_arm_until, self._clock() + LCD_WINDOW_S)
 
     async def _run_triage(self, row: StoredRequest) -> TriageResult:
         """Off the loop, so the watchdog and lease renewal keep running.
@@ -780,25 +799,12 @@ class Broker:
                 return candidate
         raise RuntimeError("unable to allocate request id")
 
-    def _match_policy(self, tool_name: str) -> _PolicyRow | None:
-        for row in self._policies:
-            if matches_tool(row.tool_pattern, tool_name):
-                return row
-        return None
-
     def _current_rule(self, tool_name: str) -> PolicyRule | None:
-        """First match, the same precedence the Warden's snapshot resolved with."""
-        return next(
-            (
-                rule
-                for rule in self._policy_rules()
-                if matches_tool(rule.tool_pattern, tool_name)
-            ),
-            None,
-        )
+        """The same precedence the Warden's snapshot resolved with."""
+        return governing_rule(tool_name, self._policy_rules())
 
     def _policy_payload(self, tool_name: str) -> dict[str, object] | None:
-        matched = self._match_policy(tool_name)
+        matched = self._current_rule(tool_name)
         if matched is None:
             return None
         return {
@@ -810,16 +816,7 @@ class Broker:
         }
 
     def _policy_rules(self) -> list[PolicyRule]:
-        return [
-            PolicyRule(
-                tool_pattern=row.tool_pattern,
-                min_dial=row.min_dial,
-                action=row.action,
-                relay_gated=row.relay_gated,
-                dwell_s=row.dwell_s,
-            )
-            for row in self._policies
-        ]
+        return [_as_rule(row) for row in self._policies]
 
     def _history(self) -> list[DecisionHistoryEntry]:
         entries: list[DecisionHistoryEntry] = []
@@ -836,32 +833,40 @@ class Broker:
         return entries
 
     def _block_tool(self, tool_name: str) -> None:
-        """Block in place: first match wins, so NEVER must not move a row.
+        """Block in place: the first match governs other tools, so move no row.
 
         Deleting the exact row and appending the block let whatever broader row
         sat behind it win instead, so a press on an escalating tool could hand
         it to an auto_approve glob. Rewriting the exact row where it stands
         keeps every other row's position, and so every other tool's winner. A
-        broader row ahead of it still wins, exactly as it did before the press.
+        matching block governs wherever it sits (`governing_rule`), so a
+        broader row ahead of it no longer shadows the press.
+
+        The block takes effect here first and is then written through, so a
+        store that fails cannot delay it; the failure is logged and the block
+        holds until a restart. DESIGN §12 Q1 makes NEVER persist (T4).
         """
-        blocked = False
+        pattern = literal_pattern(tool_name)
+        blocked: _PolicyRow | None = None
         for index, row in enumerate(self._policies):
-            if row.tool_pattern == tool_name:
-                self._policies[index] = replace(
-                    row, action=PolicyAction.BLOCK, updated_by="system"
-                )
-                blocked = True
-        if blocked:
-            return
-        self._policies.append(
-            _PolicyRow(
-                tool_pattern=tool_name,
+            if row.tool_pattern == pattern:
+                blocked = replace(row, action=PolicyAction.BLOCK, updated_by="system")
+                self._policies[index] = blocked
+        if blocked is None:
+            blocked = _PolicyRow(
+                tool_pattern=pattern,
                 min_dial=0,
                 action=PolicyAction.BLOCK,
                 relay_gated=False,
                 updated_by="system",
             )
-        )
+            self._policies.append(blocked)
+        if self._on_policy_write is None:
+            return
+        try:
+            self._on_policy_write(_as_rule(blocked), blocked.updated_by)
+        except Exception:
+            _log.exception("NEVER block for %r was not persisted", pattern)
 
     def pending_payload(self) -> dict[str, object]:
         armed_row = self.store.get(self._armed_id) if self._armed_id else None
@@ -986,6 +991,16 @@ class Broker:
         if cookie is not None and secrets.compare_digest(header, cookie):
             return
         raise HTTPException(status_code=403, detail="csrf required")
+
+
+def _as_rule(row: _PolicyRow) -> PolicyRule:
+    return PolicyRule(
+        tool_pattern=row.tool_pattern,
+        min_dial=row.min_dial,
+        action=row.action,
+        relay_gated=row.relay_gated,
+        dwell_s=row.dwell_s,
+    )
 
 
 def _allowed_routes(scope: str) -> set[tuple[str, str]]:
@@ -1221,6 +1236,7 @@ def create_app(
     tokens: Mapping[str, str] | None = None,
     host_loop: bool = False,
     triage_executor: Executor | None = None,
+    on_policy_write: Callable[[PolicyRule, str], None] | None = None,
 ) -> FastAPI:
     """Build a FastAPI app with injected doubles; tokens are minted if omitted."""
 
@@ -1237,6 +1253,7 @@ def create_app(
         csrf_secret=csrf_secret,
         tokens=tokens,
         triage_executor=triage_executor,
+        on_policy_write=on_policy_write,
     )
 
     app = FastAPI(

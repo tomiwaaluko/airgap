@@ -43,7 +43,12 @@ from airgap.broker import (
     StoredRequest,
     create_app,
 )
-from airgap.policy import PolicyRule, matches_tool, resolve
+from airgap.policy import (
+    PolicyRule,
+    governing_rule,
+    literal_pattern,
+    resolve,
+)
 from airgap.protocol import Ack, BootEvent, ButtonEvent, TickEvent
 from airgap.supervisor import Supervisor
 from airgap.transport import AckTimeout
@@ -160,6 +165,7 @@ def _harness(
     transport: AutoAckTransport | None = None,
     on_audit_hook: Callable[[str], None] | None = None,
     strict_audit: bool = False,
+    on_policy_write: Callable[[PolicyRule, str], None] | None = None,
 ) -> Harness:
     clock = Clock()
     transport = transport or AutoAckTransport()
@@ -197,6 +203,7 @@ def _harness(
         csrf_secret="csrf-test-secret",
         host_loop=host_loop,
         triage_executor=InlineExecutor() if inline_triage else None,
+        on_policy_write=on_policy_write,
     )
     return Harness(
         app=app,
@@ -1193,6 +1200,135 @@ async def _auto_approve_silent() -> None:
         assert "lcd" in cmds
 
 
+AUTO_BODY: dict[str, object] = {
+    **AGENT_BODY,
+    "tool_name": "file.read",
+    "tool_args": {"path": "README.md"},
+    "justification": "SAFE: list tables",
+}
+
+
+def _mixed_harness() -> Harness:
+    """db.drop_* reaches a human with the high-risk display; file.read auto-approves."""
+    return _harness(
+        action="auto_approve",
+        risk_class="high",
+        policies=(
+            _rule(PolicyAction.ESCALATE, pattern="db.drop_*", min_dial=0),
+            _rule(PolicyAction.AUTO_APPROVE, pattern="file.read"),
+        ),
+    )
+
+
+def _last_lcd(harness: Harness) -> dict[str, object]:
+    return _lcd_frames(harness, 0)[-1]
+
+
+def _assert_armed_display(harness: Harness, armed: Mapping[str, object]) -> None:
+    last = _last_lcd(harness)
+    assert (last["l1"], last["l2"]) == (armed["short_code"], "SEE READER")
+
+
+async def _auto_approve(harness: Harness, client: AsyncClient) -> None:
+    response = await _post_approval(client, harness.agent, AUTO_BODY)
+    body = response.json()
+    assert (body["verdict"], body["decided_by"]) == (
+        Verdict.APPROVED,
+        DecidedBy.WARDEN_AUTO,
+    )
+
+
+def test_auto_approve_never_repaints_the_lcd_of_an_armed_request() -> None:
+    _run(_auto_approve_over_armed())
+
+
+async def _auto_approve_over_armed() -> None:
+    """I-9: the flag is up for one request, so the LCD may not name another."""
+    harness = _mixed_harness()
+    async with _client(harness) as client:
+        await _startup(harness)
+        task = asyncio.create_task(_post_approval(client, harness.agent))
+        armed = await _wait_armed(harness, client)
+        _assert_armed_display(harness, armed)
+        before = len(harness.transport.writes)
+
+        await _auto_approve(harness, client)
+
+        assert _lcd_frames(harness, before) == []
+        _assert_armed_display(harness, armed)
+        assert harness.broker.armed_id == armed["request_id"]
+        await _human_deny(harness, str(armed["request_id"]))
+        await task
+
+
+def test_auto_approve_never_repaints_the_lcd_while_a_request_is_queued() -> None:
+    _run(_auto_approve_over_queued())
+
+
+async def _auto_approve_over_queued() -> None:
+    """In the dead time nothing is armed, but the next arm is already waiting."""
+    harness = _mixed_harness()
+    async with _client(harness) as client:
+        await _startup(harness)
+        first_task = asyncio.create_task(_post_approval(client, harness.agent))
+        first = await _wait_armed(harness, client)
+        second_body = {**AGENT_BODY, "tool_name": "db.drop_users"}
+        second_task = asyncio.create_task(
+            _post_approval(client, harness.agent, second_body)
+        )
+        await _wait_for(lambda: harness.store.pending_count() == 2)
+        await _human_deny(harness, str(first["request_id"]))
+        await first_task
+        assert harness.broker.armed_id is None
+        before = len(harness.transport.writes)
+
+        await _auto_approve(harness, client)
+
+        assert _lcd_frames(harness, before) == []
+        await _release_buttons(harness)
+        second = await _wait_armed(harness, client)
+        assert second["tool_name"] == "db.drop_users"
+        _assert_armed_display(harness, second)
+        await _human_deny(harness, str(second["request_id"]))
+        await second_task
+
+
+def test_auto_approve_lcd_writes_cannot_crowd_out_the_next_arm_display() -> None:
+    _run(_auto_approve_crowding())
+
+
+async def _auto_approve_crowding() -> None:
+    """Rule 3 drops a third LCD within a second, and the arm's LCD came third.
+
+    Two auto-approvals just before an escalation left the device showing the
+    second auto-approved tool name with the flag up for a different request.
+    """
+    harness = _mixed_harness()
+    async with _client(harness) as client:
+        await _startup(harness)
+        before = len(harness.transport.writes)
+        await _auto_approve(harness, client)
+        await _auto_approve(harness, client)
+        assert [frame["l1"] for frame in _lcd_frames(harness, before)] == [
+            "file.read",
+            "file.read",
+        ]
+
+        task = asyncio.create_task(_post_approval(client, harness.agent))
+        await _wait_for(lambda: harness.store.pending_count() == 1)
+        await harness.broker.pump()
+        assert harness.broker.armed_id is None
+        assert "arm" not in _cmds(_frames(harness.transport)[before:])
+
+        harness.clock.advance(1.0)
+        await harness.broker.on_event(_tick(t=1_200, btns=0))
+        await harness.broker.pump()
+        armed = await _wait_armed(harness, client)
+        _assert_armed_display(harness, armed)
+        await _human_deny(harness, str(armed["request_id"]))
+        await task
+
+
 def test_policy_block_denies_without_arming() -> None:
     _run(_policy_block())
 
@@ -1212,6 +1348,48 @@ async def _policy_block() -> None:
         assert body["decided_by"] == DecidedBy.POLICY
         cmds = _cmds(_frames(harness.transport)[before:])
         assert "arm" not in cmds
+
+
+def test_relay_gated_approve_releases_the_caller_before_the_close_frame() -> None:
+    _run(_release_before_close())
+
+
+async def _release_before_close() -> None:
+    """E-1: Rule 4a and DESIGN 7.1b order the cycle resolve, release, close.
+
+    spec/02 Rule 4b's table lists the close first. The code follows 4a, so the
+    audit row and the caller's release both precede the one gated frame.
+    """
+    harness = _harness(policies=(_rule(PolicyAction.ESCALATE, relay_gated=True),))
+    seen_at_close: list[tuple[str | None, bool]] = []
+    holder: list[str] = []
+    inner = harness.transport.write
+
+    async def probe(frame: bytes) -> Any:
+        payload = json.loads(frame.decode("ascii"))
+        if payload.get("cmd") == "relay" and payload.get("closed") is True:
+            row = harness.store.get(holder[0])
+            assert row is not None
+            seen_at_close.append((row.verdict, row.event.is_set()))
+            harness.order.append("close")
+        return await inner(frame)
+
+    harness.transport.write = probe  # type: ignore[method-assign]
+    async with _client(harness) as client:
+        await _startup(harness)
+        task = asyncio.create_task(_post_approval(client, harness.agent))
+        armed = await _wait_armed(harness, client)
+        holder.append(str(armed["request_id"]))
+        await _human_approve(harness, holder[0])
+        body = (await asyncio.wait_for(task, timeout=5)).json()
+
+    assert (body["verdict"], body["decided_by"]) == (Verdict.APPROVED, DecidedBy.HUMAN)
+    assert seen_at_close == [(Verdict.APPROVED, True)]
+    resolved_at = harness.order.index(f"audit:{AuditEvent.RESOLVED}")
+    close_at = harness.order.index("close")
+    assert (
+        resolved_at < close_at < harness.order.index(f"audit:{AuditEvent.RELAY_CLOSED}")
+    )
 
 
 def test_deny_button_unblocks_denied_human_without_relay_close() -> None:
@@ -1367,7 +1545,6 @@ async def _auth_401() -> None:
         assert health.status_code == 200
         assert health.json()["ok"] is True
         assert health.json()["link"] in {"up", "down"}
-
 
 
 def _safe_state_payloads(harness: Harness) -> list[object]:
@@ -2457,7 +2634,22 @@ NEVER_CASES: dict[str, NeverCase] = {
         policies=(_rule(PolicyAction.ESCALATE, pattern="db.*"),),
         pressed="db.drop_table",
         probes=("db.drop_table",),
-        after=PolicyAction.ESCALATE,
+        after=PolicyAction.BLOCK,
+    ),
+    "shadowed_by_an_earlier_broader_auto_approve": NeverCase(
+        policies=(
+            _rule(PolicyAction.AUTO_APPROVE, pattern="db.*", min_dial=0),
+            _rule(PolicyAction.AUTO_APPROVE, pattern="db.drop_table", min_dial=0),
+        ),
+        pressed="db.drop_table",
+        probes=("db.drop_table",),
+        after=PolicyAction.BLOCK,
+    ),
+    "glob_metacharacters_in_the_tool_name": NeverCase(
+        policies=(_rule(PolicyAction.ESCALATE, pattern="x*"),),
+        pressed="x[y]",
+        probes=("x[y]",),
+        after=PolicyAction.BLOCK,
     ),
 }
 WIDENING_NEVER_CASES = (
@@ -2521,16 +2713,17 @@ def _assert_never_edited_in_place(
     pressed: str,
 ) -> None:
     """NEVER writes a block for the exact tool name and moves no other row."""
-    exact = [row for row in before if row["tool_pattern"] == pressed]
+    pattern = literal_pattern(pressed)
+    exact = [row for row in before if row["tool_pattern"] == pattern]
     assert len(after) == len(before) + (0 if exact else 1)
     for index, row in enumerate(before):
-        if row["tool_pattern"] == pressed:
-            assert after[index]["tool_pattern"] == pressed
+        if row["tool_pattern"] == pattern:
+            assert after[index]["tool_pattern"] == pattern
             assert after[index]["action"] == PolicyAction.BLOCK
         else:
             assert after[index] == row
     if not exact:
-        assert after[-1]["tool_pattern"] == pressed
+        assert after[-1]["tool_pattern"] == pattern
         assert after[-1]["action"] == PolicyAction.BLOCK
 
 
@@ -2578,6 +2771,78 @@ async def _never_then_probe(harness: Harness, case: NeverCase) -> None:
         )
 
 
+@pytest.mark.parametrize(
+    ("policies", "written"),
+    [
+        (
+            (_rule(PolicyAction.ESCALATE, pattern="db.*"),),
+            PolicyRule(
+                tool_pattern="db.drop_table",
+                min_dial=0,
+                action=PolicyAction.BLOCK,
+                relay_gated=False,
+            ),
+        ),
+        (
+            (_rule(PolicyAction.ESCALATE, pattern="db.drop_table", relay_gated=True),),
+            PolicyRule(
+                tool_pattern="db.drop_table",
+                min_dial=10,
+                action=PolicyAction.BLOCK,
+                relay_gated=True,
+            ),
+        ),
+    ],
+)
+def test_never_is_written_through_once_it_already_blocks(
+    policies: tuple[PolicyRule, ...], written: PolicyRule
+) -> None:
+    """DESIGN §12 Q1: NEVER persists, so it must reach the policies store."""
+    calls: list[tuple[PolicyRule, str, object]] = []
+    holder: list[Harness] = []
+
+    def write(rule: PolicyRule, updated_by: str) -> None:
+        governing = governing_rule(
+            rule.tool_pattern,
+            _rules_from_payload(holder[0].broker.policies_payload()),
+        )
+        calls.append((rule, updated_by, governing))
+
+    harness = _harness(policies=policies, on_policy_write=write)
+    holder.append(harness)
+
+    async def scenario() -> None:
+        async with _client(harness) as client:
+            await _startup(harness)
+            await _press_never(harness, client, "db.drop_table")
+
+    _run(scenario())
+
+    assert calls == [(written, "system", written)]
+
+
+def test_a_failed_never_write_still_blocks_the_tool_until_restart() -> None:
+    _run(_failed_never_write_still_blocks())
+
+
+async def _failed_never_write_still_blocks() -> None:
+    def write(rule: PolicyRule, updated_by: str) -> None:
+        raise RuntimeError("policies table unavailable")
+
+    harness = _harness(
+        policies=(_rule(PolicyAction.ESCALATE, pattern="db.*"),),
+        on_policy_write=write,
+    )
+    async with _client(harness) as client:
+        await _startup(harness)
+        await _press_never(harness, client, "db.drop_table")
+        response = await _post_approval(client, harness.agent)
+    body = response.json()
+    assert (body["verdict"], body["decided_by"]) == (Verdict.DENIED, DecidedBy.POLICY)
+    assert harness.supervisor.healthy is True
+    assert AuditEvent.SAFE_STATE not in [event for event, _, _ in harness.audits]
+
+
 _NEVER_PATTERNS = (
     "*",
     "db.*",
@@ -2612,18 +2877,12 @@ _RESTRICTIVENESS = {
 }
 
 
-def _first_match(rules: Sequence[PolicyRule], tool_name: str) -> PolicyRule | None:
-    return next(
-        (rule for rule in rules if matches_tool(rule.tool_pattern, tool_name)), None
-    )
-
-
 def _compromised_warden_bound(
     rules: Sequence[PolicyRule], tool_name: str, dial: int
 ) -> int:
     """How restrictive the outcome is when the Warden proposes auto_approve."""
     return _RESTRICTIVENESS[
-        resolve(PolicyAction.AUTO_APPROVE, _first_match(rules, tool_name), dial)
+        resolve(PolicyAction.AUTO_APPROVE, governing_rule(tool_name, rules), dial)
     ]
 
 
@@ -2663,17 +2922,18 @@ def test_never_makes_no_tool_more_permissive_at_any_dial(
     policies: tuple[PolicyRule, ...], pressed: str
 ) -> None:
     """Against a Warden that always proposes auto_approve, at every dial."""
-    winner = _first_match(policies, pressed)
+    winner = governing_rule(pressed, policies)
     assume(winner is None or winner.action is not PolicyAction.BLOCK)
     harness = _harness(action="escalate", policies=policies)
 
     _run(_arm_and_press_never(harness, pressed))
 
     after = _rules_from_payload(harness.broker.policies_payload())
-    exact = [rule for rule in policies if rule.tool_pattern == pressed]
+    pattern = literal_pattern(pressed)
+    exact = [rule for rule in policies if rule.tool_pattern == pattern]
     assert len(after) == len(policies) + (0 if exact else 1)
     for index, rule in enumerate(policies):
-        if rule.tool_pattern != pressed:
+        if rule.tool_pattern != pattern:
             assert after[index] == rule
     for tool_name in _NEVER_TOOLS:
         for dial in range(12):
@@ -2683,12 +2943,9 @@ def test_never_makes_no_tool_more_permissive_at_any_dial(
                 tool_name,
                 dial,
             )
-    now = _first_match(after, pressed)
-    if winner is not None and winner.tool_pattern != pressed:
-        assert now == winner, "an earlier broader row stays the winner (E-3)"
-    elif winner is not None or matches_tool(pressed, pressed):
-        assert now is not None
-        assert now.action is PolicyAction.BLOCK
+    now = governing_rule(pressed, after)
+    assert now is not None, "NEVER leaves its own tool unmatched"
+    assert now.action is PolicyAction.BLOCK, "a broader row shadows NEVER (E-3)"
 
 
 def _record_bytes(body: Mapping[str, object]) -> int:
