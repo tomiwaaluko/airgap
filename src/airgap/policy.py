@@ -14,6 +14,7 @@ class PolicyRule:
     min_dial: int
     action: PolicyAction
     relay_gated: bool
+    dwell_s: int = 60
 
     def __post_init__(self) -> None:
         if type(self.relay_gated) is not bool:
