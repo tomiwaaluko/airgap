@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections import deque
+from collections import Counter, deque
 from collections.abc import AsyncIterator, Callable
 from contextlib import suppress
 
@@ -1723,6 +1723,7 @@ class _FifoLink:
         self.late_acks = 0
         self.answered: list[int] = []
         self._ack_ids: list[int] = []
+        self._acks_taken = 0
         self._scheduled: list[tuple[int, bytes]] = []
         self._in_flight: deque[tuple[int, bytes]] = deque()
         self._last_arrival_ms = 0
@@ -1780,11 +1781,10 @@ class _FifoLink:
     def lines_before_ack(self, command_id: int) -> int | None:
         return self._places.get(command_id)
 
-    def acks_arrived(self) -> int:
-        return len(self._ack_ids)
-
-    def ack_ids_after(self, arrived: int) -> list[int]:
-        return self._ack_ids[arrived:]
+    def take_acks(self) -> dict[int, int]:
+        taken = Counter(self._ack_ids[self._acks_taken :])
+        self._acks_taken = len(self._ack_ids)
+        return dict(taken)
 
     def close(self) -> None:
         return None
@@ -2779,8 +2779,9 @@ class _LinePort:
     The ack of each next ping can be lost, sent twice, or arrive under
     another id, any frame's ack can be lost, and a line the device never sent
     can land ahead of lines still in transit, or the instant a given frame
-    is written. Each write the port saw answered inside its deadline, by
-    whatever line, is listed in `answered`.
+    is written. Everything in transit can be released at once, in order, as
+    an adapter that stalled delivers its buffer. Each write the port saw
+    answered inside its deadline, by whatever line, is listed in `answered`.
     """
 
     def __init__(self, clock: Clock) -> None:
@@ -2814,6 +2815,14 @@ class _LinePort:
         """Land a line the device never sent, ahead of lines still in transit."""
         index = sum(1 for arrival_ms, _ in self._in_flight if arrival_ms <= at_ms)
         self._in_flight.insert(index, (at_ms, line))
+
+    def flush(self) -> int:
+        """Land every line in transit now, in order; return how many are acks."""
+        self._in_flight = deque(
+            (min(arrival_ms, self.now_ms), line) for arrival_ms, line in self._in_flight
+        )
+        self._last_arrival_ms = min(self._last_arrival_ms, self.now_ms)
+        return sum(1 for _, line in self._in_flight if isinstance(decode(line), Ack))
 
     def reset(self, *, deaf_ms: int) -> int:
         """The device restarts now, hears nothing for `deaf_ms`, then boots."""
@@ -3795,5 +3804,49 @@ def test_a_press_t_exactly_past_what_drift_allows_after_a_ping_is_refused(
         await rig.drain_rest()
 
         _assert_outcome(rig, RID, honoured=honoured, relay_gated=relay_gated)
+
+    _run(scenario())
+
+
+@pytest.mark.usefixtures("_ack_deadline_in_host_time")
+@pytest.mark.parametrize("relay_gated", [True, False])
+@pytest.mark.parametrize(
+    ("judged_after_ms", "honoured"), [(28_000, True), (30_000, False)]
+)
+def test_a_burst_of_140_late_acks_in_one_read_leaves_no_frame_owed(
+    judged_after_ms: int, honoured: bool, relay_gated: bool
+) -> None:
+    """The line lags 70 s, then the adapter delivers its whole buffer at once.
+
+    Every ping of the lag missed its deadline and stays owed until its own
+    ack lands. Then at least 140 of those acks arrive in one read, before the
+    Supervisor next settles. Keeping only the newest 64 ack ids dropped the
+    rest, so their pings stayed owed for good and a watched press 28.0 s old
+    on the healthy link that followed was refused until a restart. Every ack
+    is settled: the next request's ping vouches for a press 28.0 s old, and
+    one 30.0 s old is refused.
+    """
+
+    async def scenario() -> None:
+        rig = _LineRig()
+        await rig.start(relay_gated=relay_gated)
+        await _lag_line_port(rig, 70_000)
+        await rig.run_to(rig.now_ms + 70_000, drain=True)
+
+        assert rig.port.flush() >= 140
+        await rig.run_to(rig.now_ms + 50, drain=True)
+        rig.port.latency_ms = 0
+        rig.supervisor.disarm()
+        await rig.run_to(rig.now_ms + 3_000, drain=True)
+        await rig.arm(OTHER, relay_gated=relay_gated)
+        ping_ms = await rig.run_to_ping(rig.now_ms + _PRESS_AT_MS)
+        await rig.run_to(ping_ms + 490, drain=True)
+        press = rig.press_now()
+        await rig.run_to(rig.now_ms + judged_after_ms, drain=False)
+
+        await rig.drain_through(press)
+
+        _assert_outcome(rig, OTHER, honoured=honoured, relay_gated=relay_gated)
+        assert rig.released == []
 
     _run(scenario())

@@ -157,7 +157,7 @@ class Supervisor:
         self._writes_in_flight = 0
         self._written: deque[float] = deque(maxlen=_WRITES_KEPT)
         self._owed: dict[int, int] = {}
-        self._acks_settled = transport.acks_arrived()
+        transport.take_acks()
         self._late_ids: set[int] = set()
         self._approve: ButtonEvent | None = None
         self._approve_seq = 0
@@ -595,28 +595,26 @@ class Supervisor:
         could not show that: an ack line answering none of our frames, read
         before the Supervisor existed or arriving mid-session, stood in for
         one still owed (R2). Such a line strikes off nothing here unless its
-        id is owed, and acks read before the Supervisor existed are never even
-        looked at. An ack that comes back under another frame's id, or never,
-        leaves its frame owed, and nothing else ever strikes it off: while the
-        frame's own ack may still be on its way, the host cannot tell that
-        line from an extra one (`_vouches_from`). An id evicted from the
-        transport's list is missing, which also only leaves a frame owed. An
-        extra line under the very id of a frame still owed does strike it
+        id is owed, and acks read before the Supervisor existed were taken
+        and dropped when it started, unlooked at. An ack that comes back
+        under another frame's id, or never, leaves its frame owed, and
+        nothing else ever strikes it off: while the frame's own ack may still
+        be on its way, the host cannot tell that line from an extra one
+        (`_vouches_from`). The transport keeps every ack under its id until
+        it is taken here, so none is lost to settling however many land in
+        one read; dropping all but the newest 64 left the rest owed for good.
+        An extra line under the very id of a frame still owed does strike it
         off: nothing in the line tells it from that frame's own ack, which may
         then still be on its way. That is why a ping vouches from one frame
         further back than the frames it leaves owed (`_note_ping`): one such
         line cannot make a press look younger than it is.
         """
-        arrived = self._transport.acks_arrived()
-        if arrived <= self._acks_settled:
-            return
-        for command_id in self._transport.ack_ids_after(self._acks_settled):
+        for command_id, count in self._transport.take_acks().items():
             owed = self._owed.get(command_id, 0)
-            if owed > 1:
-                self._owed[command_id] = owed - 1
-            elif owed == 1:
+            if owed > count:
+                self._owed[command_id] = owed - count
+            elif owed:
                 del self._owed[command_id]
-        self._acks_settled = arrived
 
     def _note_arm_sent(self) -> None:
         """Keep the first write of `arm` R, acked or not, for condition 5.

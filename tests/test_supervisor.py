@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections import Counter
 from collections.abc import AsyncIterator, Awaitable
 from typing import cast
 
@@ -51,6 +52,7 @@ class AutoAckTransport:
         self.ticks_arrived = 0
         self.newest_t: int | None = None
         self.acked: list[int] = []
+        self._acks_taken = 0
 
     @property
     def connected(self) -> bool:
@@ -78,16 +80,15 @@ class AutoAckTransport:
         """No device line is modelled, so no ack can be placed among them."""
         return None
 
-    def acks_arrived(self) -> int:
-        """Counts the acks this class returns; an override returning its own does not.
+    def take_acks(self) -> dict[int, int]:
+        """Hands over the acks this class returns; an override's own are not.
 
         Undercounting only leaves an ack looking owed, which keeps pings from
         vouching and never lets one vouch.
         """
-        return len(self.acked)
-
-    def ack_ids_after(self, arrived: int) -> list[int]:
-        return self.acked[arrived:]
+        taken = Counter(self.acked[self._acks_taken :])
+        self._acks_taken = len(self.acked)
+        return dict(taken)
 
     def close(self) -> None:
         self._closed = True

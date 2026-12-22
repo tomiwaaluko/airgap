@@ -248,37 +248,53 @@ def test_mock_counts_a_scripted_ack_when_it_arrives_matched_or_not() -> None:
     assert transport.acks_arrived() == 3
 
 
-def test_serial_lists_ack_ids_in_arrival_order_after_a_count() -> None:
-    """An ack read before a caller looked is skipped by passing the count then."""
+def test_serial_hands_over_ack_ids_once_each_whoever_took_them() -> None:
+    """An ack taken before a caller's write is not counted against that write."""
     serial = _FakeSerial(
         [b'{"id":7,"ok":true}\n', _TICK_1000 + b'{"id":1,"ok":true}\n' + _TICK_2000]
     )
     transport = SerialTransport("COM_TEST", serial_factory=lambda **_: serial)
 
     transport.poll_ticks()
-    before = transport.acks_arrived()
+    before = transport.take_acks()
     assert asyncio.run(transport.write(b'{"id":1,"cmd":"ping"}\n')) == Ack(1, True)
 
-    assert before == 1
-    assert transport.ack_ids_after(0) == [7, 1]
-    assert transport.ack_ids_after(before) == [1]
-    assert transport.ack_ids_after(transport.acks_arrived()) == []
+    assert before == {7: 1}
+    assert transport.take_acks() == {1: 1}
+    assert transport.take_acks() == {}
 
 
-def test_serial_lists_only_the_ack_ids_it_still_keeps() -> None:
-    """An evicted id is missing, never invented, so it can only look unanswered."""
-    acks = b"".join(b'{"id":%d,"ok":true}\n' % n for n in range(1, 71))
-    serial = _FakeSerial([acks])
+def test_serial_keeps_every_ack_until_taken_however_many_arrive_at_once() -> None:
+    """One dropped before it is taken would leave its frame owed for good.
+
+    This replaces a test that pinned the old behaviour, where only the newest
+    64 ids were kept and a burst silently lost the rest.
+    """
+    acks = b"".join(b'{"id":%d,"ok":true}\n' % n for n in range(1, 141))
+    again = b"".join(b'{"id":%d,"ok":true}\n' % n for n in range(1, 11))
+    serial = _FakeSerial([acks + again])
     transport = SerialTransport("COM_TEST", serial_factory=lambda **_: serial)
 
     transport.poll_ticks()
 
-    assert transport.acks_arrived() == 70
-    assert transport.ack_ids_after(0) == list(range(7, 71))
-    assert transport.ack_ids_after(68) == [69, 70]
+    assert transport.acks_arrived() == 150
+    assert transport.take_acks() == {n: 2 if n <= 10 else 1 for n in range(1, 141)}
+    assert transport.take_acks() == {}
 
 
-def test_mock_lists_ack_ids_when_they_arrive_matched_or_not() -> None:
+def test_serial_counts_but_keeps_no_ack_under_an_id_no_frame_can_carry() -> None:
+    """Ids wrap at 65535 back to 1, so these name no frame, and keep no memory."""
+    lines = [b'{"id":%d,"ok":true}\n' % n for n in (0, -4, 65536, 10**30, 65535)]
+    serial = _FakeSerial([b"".join(lines)])
+    transport = SerialTransport("COM_TEST", serial_factory=lambda **_: serial)
+
+    transport.poll_ticks()
+
+    assert transport.acks_arrived() == 5
+    assert transport.take_acks() == {65535: 1}
+
+
+def test_mock_hands_over_ack_ids_when_they_arrive_matched_or_not() -> None:
     transport = MockTransport(
         [
             b'{"id":7,"ok":true}\n',
@@ -289,11 +305,11 @@ def test_mock_lists_ack_ids_when_they_arrive_matched_or_not() -> None:
     )
 
     assert asyncio.run(transport.write(b'{"id":1,"cmd":"ping"}\n')) == Ack(1, True)
-    assert transport.ack_ids_after(0) == [7, 1]
+    assert transport.take_acks() == {7: 1, 1: 1}
 
     asyncio.run(_collect(transport.read_lines()))
 
-    assert transport.ack_ids_after(1) == [1, 9]
+    assert transport.take_acks() == {9: 1}
 
 
 def _collect_lines(lines: list[bytes]) -> list[Ack | BootEvent | TickEvent | None]:
