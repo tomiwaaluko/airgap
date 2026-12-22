@@ -97,7 +97,8 @@ class StallingTransport(AutoAckTransport):
     """Holds one chosen command open so a test can act inside its ack wait.
 
     `after_frame` decides whether the frame has already reached the device when
-    the stall begins, or is still waiting to be written.
+    the stall begins, or is still waiting to be written. The ack it returns
+    is counted like any other.
     """
 
     def __init__(self) -> None:
@@ -118,6 +119,7 @@ class StallingTransport(AutoAckTransport):
         await self.release.wait()
         if not self.after_frame:
             self.writes.append(frame)
+        self.acked.append(int(payload["id"]))
         return Ack(int(payload["id"]), True)
 
 
