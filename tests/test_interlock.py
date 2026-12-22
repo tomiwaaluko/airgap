@@ -10,7 +10,7 @@ from contextlib import suppress
 from itertools import pairwise
 
 import pytest
-from hypothesis import HealthCheck, given, settings
+from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 from test_supervisor import (
     AutoAckTransport,
@@ -3537,7 +3537,52 @@ _ACK_FATES = st.sampled_from(
     press_at_ms=st.integers(8_000, 12_000),
     late_latency_ms=st.integers(0, 1_500),
     age_ms=st.integers(30_000, 30_900),
+    stamped_ahead_ms=st.integers(1_000, 5_000),
     relay_gated=st.booleans(),
+)
+@example(
+    lead_ms=451,
+    latency_ms=1_050,
+    fates=[(2,)],
+    extra=None,
+    press_at_ms=8_000,
+    late_latency_ms=1_400,
+    age_ms=30_000,
+    stamped_ahead_ms=1_000,
+    relay_gated=True,
+)
+@example(
+    lead_ms=451,
+    latency_ms=1_050,
+    fates=[(2,)],
+    extra=None,
+    press_at_ms=8_000,
+    late_latency_ms=1_400,
+    age_ms=30_000,
+    stamped_ahead_ms=1_000,
+    relay_gated=False,
+)
+@example(
+    lead_ms=1,
+    latency_ms=1_050,
+    fates=[(2,)],
+    extra=None,
+    press_at_ms=10_050,
+    late_latency_ms=51,
+    age_ms=30_000,
+    stamped_ahead_ms=1_000,
+    relay_gated=True,
+)
+@example(
+    lead_ms=1,
+    latency_ms=1_050,
+    fates=[(2,)],
+    extra=None,
+    press_at_ms=10_050,
+    late_latency_ms=51,
+    age_ms=30_000,
+    stamped_ahead_ms=1_000,
+    relay_gated=False,
 )
 def test_no_fault_schedule_with_one_extra_line_approves_a_press_30_s_old(
     lead_ms: int,
@@ -3547,6 +3592,7 @@ def test_no_fault_schedule_with_one_extra_line_approves_a_press_30_s_old(
     press_at_ms: int,
     late_latency_ms: int,
     age_ms: int,
+    stamped_ahead_ms: int,
     relay_gated: bool,
 ) -> None:
     """Any losses, duplicates and rewrites, plus at most one extra ack line.
@@ -3561,6 +3607,14 @@ def test_no_fault_schedule_with_one_extra_line_approves_a_press_30_s_old(
     judged 30.0 to 30.9 s after it was sent, so the arm, older still, cannot
     vouch, and no ping may: the press is refused on both the relay-gated and
     consent paths.
+
+    The press's `t` is stamped 1 to 5 s ahead, as a corrupted frame's may be.
+    Every tick then puts it under 30 s old, so only the bound host time and
+    the pings give can refuse it. With a true `t`, the ticks seen right after
+    the press refused it first and the ping bound was never reached. The
+    explicit examples are schedules on which a ping that ignored the frames
+    owed when it was written, or vouched from its own write, approved a
+    press 30.0 s old.
     """
 
     async def scenario() -> None:
@@ -3575,7 +3629,7 @@ def test_no_fault_schedule_with_one_extra_line_approves_a_press_30_s_old(
             rig.port.extra_on_write[base + written] = base + written - back
         await rig.run_to(press_at_ms, drain=True)
         rig.port.latency_ms = late_latency_ms
-        press = rig.press_now()
+        press = rig.press_now(stamped_ahead_ms=stamped_ahead_ms)
         sent_ms = rig.now_ms
         await rig.run_to(sent_ms + 3_000, drain=False)
         rig.port.latency_ms = 0
@@ -3591,35 +3645,42 @@ def test_no_fault_schedule_with_one_extra_line_approves_a_press_30_s_old(
 
 
 @pytest.mark.usefixtures("_ack_deadline_in_host_time")
+@pytest.mark.parametrize("relay_gated", [True, False])
 @pytest.mark.parametrize(
-    ("lost_count", "wait_ms", "max_pings"), [(1, 600, 2), (4, 1_100, 8)]
+    ("judged_after_ms", "honoured"), [(28_000, True), (30_000, False)]
 )
+@pytest.mark.parametrize("lost", [1, 2, 3, 4, 5])
 def test_recovery_bound_after_lost_acks_when_arm_is_over_30_s_old(
-    lost_count: int, wait_ms: int, max_pings: int
+    lost: int, judged_after_ms: int, honoured: bool, relay_gated: bool
 ) -> None:
-    """Explicit recovery bound: 1 lost ack recovers in 1 round (<=0.5 s, 2 pings);
-    4 lost acks recover in 2 rounds (<=1.0 s, 8 pings).
+    """Only pings written after the loss can date the press, and they do.
 
-    The arm is 40 s old when the losses happen, so only pings can vouch.
+    The acks of `lost` LED frames written back to back 40 s after the arm
+    are lost, so those frames stay owed for the life of the Supervisor. The
+    press goes out at least 2.1 s after the last of them, 10 ms before the
+    next ping is due, so no ping from before the loss can date it under
+    30 s: only one written after the loss can. Recovery bound: pings then
+    come 1.5 s / (lost + 2) apart, at least 250 ms, so a press sent at any
+    moment is at most 1.5 s younger than the write that dates it for up to
+    four frames owed, and 1.75 s for five. A watched press 28.0 s old
+    approves and one 30.0 s old is refused.
     """
 
     async def scenario() -> None:
         rig = _LineRig()
-        await rig.start(relay_gated=True)
+        await rig.start(relay_gated=relay_gated)
         await rig.run_to(_PRESS_AT_MS, drain=True)
-        for _ in range(lost_count):
-            with pytest.raises(AckTimeout):
-                await rig.send_led(lost=True)
-        pings_before = len(rig.pings())
-        await rig.run_to(rig.now_ms + wait_ms, drain=True)
-        pings_sent = len(rig.pings()) - pings_before
-        assert 1 <= pings_sent <= max_pings
+        fault_ms = await _lose_led_acks(rig, lost)
+        ping_ms = await rig.run_to_ping(fault_ms + 2_100)
+        gap_ms = ping_ms - rig.ping_times()[-2]
+        await rig.run_to(ping_ms + gap_ms - 10, drain=True)
         press = rig.press_now()
-        await rig.run_to(rig.now_ms + 28_000, drain=False)
+        await rig.run_to(rig.now_ms + judged_after_ms, drain=False)
 
         await rig.drain_through(press)
 
-        _assert_outcome(rig, RID, honoured=True, relay_gated=True)
+        _assert_outcome(rig, RID, honoured=honoured, relay_gated=relay_gated)
+        assert rig.released == []
 
     _run(scenario())
 
