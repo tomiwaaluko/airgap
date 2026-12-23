@@ -10,14 +10,14 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import TextIO, cast
 
-from sqlalchemy import select, text
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy import TextClause, select, text
+from sqlalchemy.dialects.postgresql import Insert, insert
 from sqlalchemy.orm import Session, sessionmaker
 
-from airgap.audit import append
+from airgap.audit import append, append_in
 from airgap.broker import RequestStore, StoredRequest, create_app, run
 from airgap.models import Policy, Request, database_url, session_factory
-from airgap.policy import PolicyRule, governing_rule
+from airgap.policy import PolicyRule, strictest_rule
 from airgap.protocol import BootEvent, decode
 from airgap.supervisor import Supervisor
 from airgap.transport import SerialTransport
@@ -85,7 +85,7 @@ def policy_rules_from_rows(rows: Sequence[object]) -> list[PolicyRule]:
 
 
 def _relay_gated_for(tool_name: str, policies: Sequence[PolicyRule]) -> bool:
-    rule = governing_rule(tool_name, policies)
+    rule = strictest_rule(tool_name, policies)
     return rule is not None and rule.relay_gated
 
 
@@ -132,6 +132,37 @@ def load_demo_state(session: Session) -> tuple[list[PolicyRule], RequestStore]:
     return rules, store
 
 
+def _write_timeouts(lock_timeout_ms: int, statement_timeout_ms: int) -> TextClause:
+    return text(
+        "SELECT set_config('lock_timeout', :lock_timeout, true), "
+        "set_config('statement_timeout', :statement_timeout, true)"
+    ).bindparams(
+        lock_timeout=f"{lock_timeout_ms}ms",
+        statement_timeout=f"{statement_timeout_ms}ms",
+    )
+
+
+def _policy_upsert(rule: PolicyRule, updated_by: str, columns: Sequence[str]) -> Insert:
+    """One `INSERT ... ON CONFLICT` per row; a stored row takes only `columns`.
+
+    One statement decides insert or update, so a row written between a read
+    and a write cannot make it fail.
+    """
+    stmt = insert(Policy).values(
+        tool_pattern=rule.tool_pattern,
+        min_dial=rule.min_dial,
+        action=_action(rule.action).value,
+        relay_gated=rule.relay_gated,
+        dwell_s=rule.dwell_s,
+        updated_at=datetime.now(UTC),
+        updated_by=updated_by,
+    )
+    return stmt.on_conflict_do_update(
+        index_elements=[Policy.tool_pattern],
+        set_={column: stmt.excluded[column] for column in columns},
+    )
+
+
 def policy_writer(
     factory: sessionmaker[Session],
     *,
@@ -145,9 +176,7 @@ def policy_writer(
     DESIGN §12 Q1. A row the table already holds keeps its `min_dial`,
     `relay_gated` and `dwell_s`: the broker's copy was read at its startup
     and may be stale or missing, and storing it whole put defaults over a
-    `relay_gated` row edited since. A missing row is inserted whole. One
-    `INSERT ... ON CONFLICT` decides which, so a row written between a read
-    and a write cannot make the statement fail.
+    `relay_gated` row edited since. A missing row is inserted whole.
 
     The broker calls this on its event loop, inside the NEVER press and
     before the disarm is sent. Without a timeout, a row lock held by any other
@@ -155,38 +184,56 @@ def policy_writer(
     timeouts are local to the write's own transaction; a write they cancel
     raises, and the broker retries it.
     """
-    timeouts = text(
-        "SELECT set_config('lock_timeout', :lock_timeout, true), "
-        "set_config('statement_timeout', :statement_timeout, true)"
-    ).bindparams(
-        lock_timeout=f"{lock_timeout_ms}ms",
-        statement_timeout=f"{statement_timeout_ms}ms",
-    )
+    timeouts = _write_timeouts(lock_timeout_ms, statement_timeout_ms)
 
     def write(rule: PolicyRule, updated_by: str) -> None:
-        stmt = insert(Policy).values(
-            tool_pattern=rule.tool_pattern,
-            min_dial=rule.min_dial,
-            action=_action(rule.action).value,
-            relay_gated=rule.relay_gated,
-            dwell_s=rule.dwell_s,
-            updated_at=datetime.now(UTC),
-            updated_by=updated_by,
-        )
         with factory() as session, session.begin():
             session.execute(timeouts)
             session.execute(
-                stmt.on_conflict_do_update(
-                    index_elements=[Policy.tool_pattern],
-                    set_={
-                        "action": stmt.excluded.action,
-                        "updated_at": stmt.excluded.updated_at,
-                        "updated_by": stmt.excluded.updated_by,
-                    },
-                )
+                _policy_upsert(rule, updated_by, ("action", "updated_at", "updated_by"))
             )
 
     return write
+
+
+def policy_editor(
+    factory: sessionmaker[Session],
+    *,
+    lock_timeout_ms: int = POLICY_WRITE_LOCK_TIMEOUT_MS,
+    statement_timeout_ms: int = POLICY_WRITE_STATEMENT_TIMEOUT_MS,
+) -> Callable[[PolicyRule, str, Mapping[str, object]], None]:
+    """Store a dashboard edit whole, with its audit row (spec/03 E-2).
+
+    Unstored, a dashboard block was gone after the next restart. Audited and
+    stored in two transactions, a store that failed left a `policy_changed`
+    row in the chain for an edit that never took effect. The row is chained
+    first and the policy row written after it, in one transaction, so both
+    commit or neither does. Unlike `policy_writer`, every column is the
+    edit's: the `PUT` body is the whole row.
+
+    The broker calls this on its event loop inside the `PUT` handler, so the
+    policy write carries NEVER's timeouts. They are set after the audit row,
+    so they bound the policy write and leave the chain write as `append`
+    makes it; either one cancels the whole transaction, and the broker
+    refuses the edit with `503`.
+    """
+    timeouts = _write_timeouts(lock_timeout_ms, statement_timeout_ms)
+    columns = (
+        "min_dial",
+        "action",
+        "relay_gated",
+        "dwell_s",
+        "updated_at",
+        "updated_by",
+    )
+
+    def edit(rule: PolicyRule, updated_by: str, change: Mapping[str, object]) -> None:
+        with factory() as session, session.begin():
+            append_in(session, AuditEvent.POLICY_CHANGED, None, change)
+            session.execute(timeouts)
+            session.execute(_policy_upsert(rule, updated_by, columns))
+
+    return edit
 
 
 def require_serial_port(*, env: Mapping[str, str] | None = None) -> str:
@@ -309,6 +356,7 @@ def run_broker(*, stdout: TextIO | None = None) -> int:
         origin_allowlist=(_ORIGIN,),
         host_loop=True,
         on_policy_write=policy_writer(factory),
+        on_policy_edit=policy_editor(factory),
     )
     run(app, port=8741)
     return 0

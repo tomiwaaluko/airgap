@@ -408,6 +408,84 @@ async def _policy_fallback_prefers_block() -> None:
     assert snapshot.policy["action"] == "block"
 
 
+@pytest.mark.parametrize("reverse", [False, True], ids=("broad-first", "exact-first"))
+def test_policy_fallback_combines_every_matching_row(reverse: bool) -> None:
+    _run(_policy_fallback_combines(reverse))
+
+
+async def _policy_fallback_combines(reverse: bool) -> None:
+    """E-3: the reader's fallback read the rows in list order, as first match."""
+    rows: list[dict[str, object]] = [
+        {
+            "tool_pattern": "lamp.*",
+            "min_dial": 10,
+            "action": "auto_approve",
+            "relay_gated": False,
+            "dwell_s": 60,
+        },
+        {
+            "tool_pattern": "lamp.on",
+            "min_dial": 10,
+            "action": "escalate",
+            "relay_gated": True,
+            "dwell_s": 20,
+        },
+    ]
+    app = FastAPI()
+
+    @app.get("/pending")
+    async def pending() -> dict[str, object]:
+        return {
+            "link": "up",
+            "armed": {
+                "request_id": "a91f3c2e",
+                "actor": "claude-code/session-4f2a",
+                "tool_name": "lamp.on",
+                "tool_args": {},
+                "justification": "light",
+                "risk_class": "medium",
+                "short_code": "ABCD",
+                "relay_gated": True,
+                "reasoning": "gated",
+                "dial": 5,
+                "elapsed_s": 1,
+                "policy": None,
+            },
+            "queue": [],
+        }
+
+    @app.get("/policies")
+    async def policies() -> dict[str, object]:
+        return {"policies": rows[::-1] if reverse else rows}
+
+    @app.get("/audit")
+    async def audit() -> dict[str, object]:
+        return {"events": []}
+
+    @app.get("/health")
+    async def health() -> dict[str, object]:
+        return {"ok": True, "link": "up", "pending": 1}
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://127.0.0.1",
+    ) as inner:
+        watcher = Watcher(
+            broker_url="http://127.0.0.1",
+            token="ui-ro-test",
+            http_client=GetOnlyClient(inner, token="ui-ro-test"),
+        )
+        snapshot = await watcher.tick()
+
+    assert snapshot.policy == {
+        "tool_pattern": "lamp.on",
+        "min_dial": 10,
+        "action": "escalate",
+        "relay_gated": True,
+        "dwell_s": 20,
+    }
+
+
 def test_cli_watch_requires_ui_ro_token(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("AIRGAP_UI_RO_TOKEN", raising=False)
     with pytest.raises(SystemExit, match="usage: airgap watch"):

@@ -62,6 +62,7 @@ class AuditEvent(StrEnum):
     REQUEST_CREATED = "request_created"
     WARDEN_VERDICT = "warden_verdict"
     POLICY_OVERRIDE = "policy_override"
+    POLICY_CHANGED = "policy_changed"
     ARMED = "armed"
     BUTTON = "button"
     RELAY_CLOSED = "relay_closed"

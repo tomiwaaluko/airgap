@@ -452,6 +452,38 @@ def test_check_policy_and_resolution_see_a_block_behind_a_broader_row() -> None:
     assert result.resolved is PolicyAction.BLOCK
 
 
+@pytest.mark.parametrize("reverse", [False, True], ids=("broad-first", "exact-first"))
+def test_check_policy_and_resolution_combine_every_matching_row(reverse: bool) -> None:
+    """E-3: first match showed the Warden `lamp.*` alone, relay gate dropped."""
+    client = ScriptedClient(
+        [
+            _tool_use("check_policy", {"tool_name": "lamp.on"}),
+            _text_message(_proposal_json("auto_approve")),
+        ]
+    )
+    gated = PolicyRule(
+        tool_pattern="lamp.on",
+        min_dial=10,
+        action=PolicyAction.ESCALATE,
+        relay_gated=True,
+    )
+    policies = (_auto_rule("lamp.*"), gated)
+
+    result, _ = _triage(
+        client,
+        _request(tool_name="lamp.on"),
+        policies=policies[::-1] if reverse else policies,
+    )
+
+    payload = json.loads(_tool_results(client.calls[1])[0]["content"])
+    assert (payload["tool_pattern"], payload["action"], payload["relay_gated"]) == (
+        "lamp.on",
+        "escalate",
+        True,
+    )
+    assert result.resolved is PolicyAction.ESCALATE
+
+
 def test_resolve_uses_the_request_tool_not_the_one_the_model_looked_up() -> None:
     client = ScriptedClient(
         [

@@ -12,7 +12,7 @@ from datetime import UTC, datetime
 from typing import Any, Protocol, cast
 
 from airgap.models import WardenAssessment
-from airgap.policy import PolicyRule, governing_rule, resolve
+from airgap.policy import PolicyRule, resolve, strictest_rule
 from airgap.vocab import PolicyAction
 
 # No check_injection_signature: DESIGN.md T2 withdrew LLM-side injection
@@ -312,7 +312,7 @@ def _user_prompt(request: TriageRequest) -> str:
 
 
 def _find_rule(tool_name: str, policies: Sequence[PolicyRule]) -> PolicyRule | None:
-    return governing_rule(tool_name, policies)
+    return strictest_rule(tool_name, policies)
 
 
 def _classify_risk(tool_name: str) -> dict[str, object]:

@@ -51,8 +51,9 @@ comments instead of implementing it.**
 2. **Fail closed, with the right verdict.** Lost serial link, crashed broker,
    timeout, device reset, and unparseable frames all leave the relay **open** and
    release every blocked caller with a refusal. The *verdict* recorded differs and
-   the distinction matters: `link_lost`, `expired`, and `denied`/`device_reset`
-   are peers, and none of them is "denied with a reason string" (`spec/05`).
+   the distinction matters: `link_lost` and `expired` are verdicts, never
+   "denied with a reason string" (`spec/05`). A device reset is a denial:
+   verdict `denied`, reason `device_reset`, `decided_by=system`.
 3. **The autonomy dial is read-only to software.** Firmware reports `A0`. Nothing
    in the system can set it. That is the entire point of having a physical dial.
 4. **The policy engine can only narrow the Warden's verdict.** See the resolution

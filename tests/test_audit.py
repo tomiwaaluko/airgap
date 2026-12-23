@@ -1,5 +1,6 @@
 """Audit-chain behavior and tamper-localization tests."""
 
+import threading
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
@@ -234,3 +235,90 @@ def test_verify_chain_starts_at_requested_sequence(migrated_engine: Engine) -> N
 
     assert audit.verify_chain() == (False, 1)
     assert audit.verify_chain(from_seq=2) == (True, None)
+
+
+def test_a_row_chained_in_a_transaction_that_rolls_back_leaves_no_trace(
+    migrated_engine: Engine,
+) -> None:
+    """A stored policy edit and its `policy_changed` row commit together (E-2).
+
+    Written in its own transaction, the row stayed in the chain when the
+    policy write after it failed, recording an edit that never happened.
+    Rolled back with the caller's transaction it leaves nothing, and the
+    chain goes on from the last row that committed.
+    """
+    audit.append(AuditEvent.REQUEST_CREATED, "a0000001", {"step": 1})
+    with pytest.raises(RuntimeError, match="policy write failed"):
+        with Session(migrated_engine) as session, session.begin():
+            audit.append_in(session, AuditEvent.POLICY_CHANGED, None, {"step": 2})
+            raise RuntimeError("policy write failed")
+    assert [row.payload for row in _rows(migrated_engine)] == [{"step": 1}]
+
+    with Session(migrated_engine) as session, session.begin():
+        audit.append_in(session, AuditEvent.POLICY_CHANGED, None, {"step": 3})
+    audit.append(AuditEvent.RESOLVED, "a0000001", {"step": 4})
+
+    rows = _rows(migrated_engine)
+    assert [(row.event, row.payload) for row in rows] == [
+        ("request_created", {"step": 1}),
+        ("policy_changed", {"step": 3}),
+        ("resolved", {"step": 4}),
+    ]
+    assert audit.verify_chain() == (True, None)
+
+
+def _waits_on_the_chain_lock(database: Engine, thread: threading.Thread) -> bool:
+    """True once `thread`'s append is seen waiting on the `audit_log` lock."""
+    for _ in range(400):
+        with database.connect() as connection:
+            waiting = connection.execute(
+                text(
+                    "SELECT count(*) FROM pg_stat_activity "
+                    "WHERE wait_event_type = 'Lock' "
+                    "AND query LIKE 'LOCK TABLE audit_log%'"
+                )
+            ).scalar_one()
+        if waiting:
+            return thread.is_alive()
+        thread.join(timeout=0.025)
+        if not thread.is_alive():
+            return False
+    return False
+
+
+def test_the_chain_lock_is_held_until_the_callers_transaction_ends(
+    migrated_engine: Engine,
+) -> None:
+    """Nothing appends between a row's hash and the commit that keeps it.
+
+    A row chained inside a longer transaction is hashed against the tail as
+    it stands. An append that read the same tail before that commit would
+    fork the chain, so it waits on the table lock instead.
+    """
+    audit.append(AuditEvent.REQUEST_CREATED, "a0000001", {"step": 1})
+    outcome: list[BaseException | None] = []
+
+    def append_meanwhile() -> None:
+        try:
+            audit.append(AuditEvent.RESOLVED, "a0000001", {"step": 3})
+        except BaseException as exc:
+            outcome.append(exc)
+        else:
+            outcome.append(None)
+
+    thread = threading.Thread(target=append_meanwhile, daemon=True)
+    try:
+        with Session(migrated_engine) as session, session.begin():
+            audit.append_in(session, AuditEvent.POLICY_CHANGED, None, {"step": 2})
+            thread.start()
+            assert _waits_on_the_chain_lock(migrated_engine, thread)
+    finally:
+        thread.join(timeout=30)
+
+    assert outcome == [None]
+    assert [row.payload for row in _rows(migrated_engine)] == [
+        {"step": 1},
+        {"step": 2},
+        {"step": 3},
+    ]
+    assert audit.verify_chain() == (True, None)

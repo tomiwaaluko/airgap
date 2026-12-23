@@ -42,23 +42,50 @@ def literal_pattern(tool_name: str) -> str:
     return "".join(f"[{char}]" if char in "*?[" else char for char in tool_name)
 
 
-def governing_rule(tool_name: str, rules: Sequence[PolicyRule]) -> PolicyRule | None:
-    """A matching block row governs wherever it sits; otherwise the first match.
+_STRICTNESS = {
+    PolicyAction.BLOCK: 0,
+    PolicyAction.ESCALATE: 1,
+    PolicyAction.AUTO_APPROVE: 2,
+}
 
-    First match alone let an earlier, broader row shadow a block written for
-    the exact tool, so a NEVER press could leave its tool escalating, and the
-    policies table returns its rows in no fixed order. A block can only
-    narrow, so letting any matching one govern never widens a verdict.
+
+def _named_first(rule: PolicyRule) -> tuple[int, bool, int, int, str]:
+    return (
+        _STRICTNESS[PolicyAction(rule.action)],
+        not rule.relay_gated,
+        rule.min_dial,
+        rule.dwell_s,
+        rule.tool_pattern,
+    )
+
+
+def strictest_rule(tool_name: str, rules: Sequence[PolicyRule]) -> PolicyRule | None:
+    """Every matching row narrows, so no row order can change the outcome.
+
+    First match let an earlier, broader row shadow a NEVER block written for
+    the exact tool, and let a non-gated `lamp.*` ahead of a relay-gated
+    `lamp.on` return APPROVED with no relay cycle; the policies table returns
+    its rows in no fixed order (spec/05, E-3). The result is the one rule
+    `resolve` takes: the strictest action of any match, relay-gated if any
+    match is, and the lowest `min_dial`, so the dial escalates once it reaches
+    any matching row's. Its dwell is the shortest among the relay-gated
+    matches. `tool_pattern` names the strictest matching row, for display;
+    nothing matches against it.
     """
-    first: PolicyRule | None = None
-    for rule in rules:
-        if not matches_tool(rule.tool_pattern, tool_name):
-            continue
-        if PolicyAction(rule.action) is PolicyAction.BLOCK:
-            return rule
-        if first is None:
-            first = rule
-    return first
+    matched = [rule for rule in rules if matches_tool(rule.tool_pattern, tool_name)]
+    if not matched:
+        return None
+    gated = [rule for rule in matched if rule.relay_gated]
+    return PolicyRule(
+        tool_pattern=min(matched, key=_named_first).tool_pattern,
+        min_dial=min(rule.min_dial for rule in matched),
+        action=min(
+            (PolicyAction(rule.action) for rule in matched),
+            key=_STRICTNESS.__getitem__,
+        ),
+        relay_gated=bool(gated),
+        dwell_s=min(rule.dwell_s for rule in gated or matched),
+    )
 
 
 def resolve(

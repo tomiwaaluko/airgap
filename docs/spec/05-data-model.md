@@ -1,4 +1,12 @@
-# Data Model — FROZEN CONTRACT v1
+# Data Model — FROZEN CONTRACT v1.1
+
+> **v1.1 (2026-12-22), held questions E-2, E-3 and L-2.** E-2: `DESIGN.md`
+> N-T8 and R7, and AIR-13, require policy edits to be audited, and this table
+> had no event to record one. Added `policy_changed`. E-3: said nothing about
+> which row governs when several patterns match one tool, so an earlier
+> broader row could shadow a NEVER block, and the answer depended on the
+> order Postgres returned rows in. L-2: `DESIGN.md` §12 Q1 decided that NEVER
+> persists; this table did not say how.
 
 Postgres. SQLAlchemy 2.x declarative models in `src/airgap/models.py`, Alembic
 migrations in `migrations/`. SQLite is acceptable for local tests only; nothing
@@ -54,11 +62,21 @@ with a Postgres rule/trigger in the migration, not just by convention.
 |---|---|---|
 | `seq` | `bigserial` PK | |
 | `at` | `timestamptz` | |
-| `event` | `text` | `request_created`, `warden_verdict`, `policy_override`, `armed`, `button`, `relay_closed`, `relay_opened`, `lease_expired`, `resolved`, `safe_state`. A successful relay-gated approve emits exactly: `request_created`, `warden_verdict`, `armed`, `button`, `resolved`, `relay_closed`, `relay_opened`. A consent-channel approve omits the last two |
+| `event` | `text` | `request_created`, `warden_verdict`, `policy_override`, `policy_changed`, `armed`, `button`, `relay_closed`, `relay_opened`, `lease_expired`, `resolved`, `safe_state`. A successful relay-gated approve emits exactly: `request_created`, `warden_verdict`, `armed`, `button`, `resolved`, `relay_closed`, `relay_opened`. A consent-channel approve omits the last two |
 | `request_id` | `char(8)` NULL | |
 | `payload` | `jsonb` | |
 | `prev_hash` | `char(64)` | sha256 of the previous row's `row_hash`; genesis is 64 zeros |
 | `row_hash` | `char(64)` | `sha256(prev_hash ‖ seq ‖ at_iso ‖ event ‖ request_id ‖ canonical_json(payload))` |
+
+`policy_changed` records a write to `policies`, never a verdict. It is
+written **before** the edit takes effect and before the row is stored
+(invariant 5); an edit whose audit row cannot be written is refused and
+changes nothing. Payload: `{"source": "ui" | "never", "updated_by":
+text, "tool_pattern": text, "before": row | null, "after": row}`, where a
+row is `{action, min_dial, relay_gated, dwell_s}`. `request_id` is the
+pressed request for `source=never` and null for `source=ui`. It is not
+`policy_override`, which records the resolver narrowing the Warden for
+one request.
 
 Canonical JSON is: sorted keys, no whitespace, UTF-8. The exact function lives in
 `src/airgap/audit.py` and has its own test with a pinned known-good vector, so
@@ -99,6 +117,29 @@ which is why `relay_gated` is a column and not a convention.
 broad tool such as `db.execute_sql` auto-approves every possible call to it. Broad
 tools must not be given `auto_approve`; this is a convention in v1, not an
 enforced constraint, and is tracked as `DESIGN.md` §12 R8.
+
+**More than one row may match a tool, and every matching row narrows.** Any
+matching `block` row blocks. Otherwise, if any matching row is `escalate`, is
+`relay_gated`, or has a `min_dial` the dial has reached, the policy action is
+`escalate`. Only when every matching row permits it is the policy action
+`auto_approve`. The request is relay-gated if any matching row is, and its
+dwell is the smallest `dwell_s` among those rows. The table has no order
+column, and nothing may depend on the order rows are stored or returned in.
+
+A NEVER press writes a `block` row whose `tool_pattern` matches the pressed
+tool name and no other: each `*`, `?` and `[` in the name is written as a
+one-character set (`x[y]` as `x[[]y]`, `db.drop_*` as `db.drop_[*]`), so a
+tool whose name looks like a glob blocks only itself. A row already bearing
+that escaped pattern is edited in place; a broader row that happens to match
+the name, such as `db.drop_*`, is left as it is.
+
+A NEVER press upserts its `block` row into this table with
+`updated_by = 'system'`, so it survives a broker restart (`DESIGN.md` §12
+Q1). On a row the table already holds it changes only `action`,
+`updated_at` and `updated_by`, because the broker's copy of the other
+columns may be stale. The block takes effect in the running broker first; a
+failed write is logged and retried until it is stored. Nothing that seeds
+this table rewrites a row it already holds.
 
 Policy rows are evaluated **after** the Warden and can only narrow its proposal.
 The resolution table:

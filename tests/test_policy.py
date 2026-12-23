@@ -1,6 +1,7 @@
 """Deterministic policy resolution tests."""
 
 from collections.abc import Sequence
+from itertools import permutations
 from typing import cast
 
 import pytest
@@ -9,10 +10,10 @@ from hypothesis import strategies as st
 
 from airgap.policy import (
     PolicyRule,
-    governing_rule,
     literal_pattern,
     matches_tool,
     resolve,
+    strictest_rule,
 )
 from airgap.vocab import PolicyAction
 
@@ -285,35 +286,192 @@ def _first_match(tool_name: str, rules: Sequence[PolicyRule]) -> PolicyRule | No
     )
 
 
+def _strictest_outcome(
+    warden_verdict: PolicyAction,
+    tool_name: str,
+    rules: Sequence[PolicyRule],
+    dial: int,
+) -> PolicyAction:
+    """The strictest outcome any single matching row would give on its own."""
+    matched = [rule for rule in rules if matches_tool(rule.tool_pattern, tool_name)]
+    if not matched:
+        return resolve(warden_verdict, None, dial)
+    return min(
+        (resolve(warden_verdict, rule, dial) for rule in matched),
+        key=ACTION_RANK.__getitem__,
+    )
+
+
+def _spec_policy_action(
+    tool_name: str, rules: Sequence[PolicyRule], dial: int
+) -> PolicyAction | None:
+    """spec/05 E-3, read off the text: every matching row narrows."""
+    matched = [rule for rule in rules if matches_tool(rule.tool_pattern, tool_name)]
+    if not matched:
+        return None
+    if any(rule.action is PolicyAction.BLOCK for rule in matched):
+        return PolicyAction.BLOCK
+    if any(
+        rule.action is PolicyAction.ESCALATE
+        or rule.relay_gated
+        or dial >= rule.min_dial
+        for rule in matched
+    ):
+        return PolicyAction.ESCALATE
+    return PolicyAction.AUTO_APPROVE
+
+
 @pytest.mark.parametrize("ahead", tuple(PolicyAction))
 def test_a_block_behind_a_broader_row_governs(ahead: PolicyAction) -> None:
     """E-3: an earlier broader row used to shadow a NEVER block for the tool."""
     block = _row("db.drop_table", PolicyAction.BLOCK)
     rules = (_row("db.*", ahead, relay_gated=True), block)
 
-    rule = governing_rule("db.drop_table", rules)
+    rule = strictest_rule("db.drop_table", rules)
 
-    assert rule == (rules[0] if ahead is PolicyAction.BLOCK else block)
+    assert rule is not None
+    assert rule.action is PolicyAction.BLOCK
+    assert rule.tool_pattern == (
+        rules[0].tool_pattern if ahead is PolicyAction.BLOCK else block.tool_pattern
+    )
     for warden_verdict in PolicyAction:
         for dial in (0, 10):
             assert resolve(warden_verdict, rule, dial) is PolicyAction.BLOCK
 
 
-def test_without_a_matching_block_the_first_match_still_governs() -> None:
+def test_without_a_matching_block_every_matching_row_still_narrows() -> None:
+    """First match took `db.*` alone and dropped the relay gate of `db.drop_*`."""
     rules = (
         _row("db.read", PolicyAction.BLOCK),
         _row("db.*", PolicyAction.ESCALATE),
         _row("db.drop_*", PolicyAction.AUTO_APPROVE, relay_gated=True),
     )
 
-    assert governing_rule("db.drop_table", rules) == rules[1]
+    rule = strictest_rule("db.drop_table", rules)
+
+    assert rule is not None
+    assert (rule.action, rule.relay_gated) == (PolicyAction.ESCALATE, True)
 
 
 def test_no_matching_row_governs_nothing() -> None:
     rules = (_row("db.*", PolicyAction.BLOCK),)
 
-    assert governing_rule("file.read", rules) is None
-    assert governing_rule("DB.drop_table", rules) is None
+    assert strictest_rule("file.read", rules) is None
+    assert strictest_rule("DB.drop_table", rules) is None
+
+
+def test_a_broad_auto_approve_ahead_cannot_skip_a_relay_gated_exact_row() -> None:
+    """E-3: `lamp.*` ahead of a gated `lamp.on` returned APPROVED with no cycle."""
+    rules = (
+        PolicyRule(
+            tool_pattern="lamp.*",
+            min_dial=11,
+            action=PolicyAction.AUTO_APPROVE,
+            relay_gated=False,
+            dwell_s=60,
+        ),
+        PolicyRule(
+            tool_pattern="lamp.on",
+            min_dial=11,
+            action=PolicyAction.ESCALATE,
+            relay_gated=True,
+            dwell_s=45,
+        ),
+    )
+
+    for order in (rules, rules[::-1]):
+        rule = strictest_rule("lamp.on", order)
+        assert rule is not None
+        assert (rule.action, rule.relay_gated, rule.dwell_s) == (
+            PolicyAction.ESCALATE,
+            True,
+            45,
+        )
+        assert resolve(PolicyAction.AUTO_APPROVE, rule, 0) is PolicyAction.ESCALATE
+    lamp_off = strictest_rule("lamp.off", rules)
+    assert lamp_off is not None
+    assert resolve(PolicyAction.AUTO_APPROVE, lamp_off, 0) is PolicyAction.AUTO_APPROVE
+
+
+def test_a_matching_gated_auto_approve_row_gates_a_non_gated_escalate() -> None:
+    """E-3 "Yes": any matching relay_gated row runs the relay cycle."""
+    rules = (
+        _row("pump.*", PolicyAction.ESCALATE),
+        _row("pump.start", PolicyAction.AUTO_APPROVE, relay_gated=True),
+    )
+
+    for order in (rules, rules[::-1]):
+        rule = strictest_rule("pump.start", order)
+        assert rule is not None
+        assert (rule.action, rule.relay_gated) == (PolicyAction.ESCALATE, True)
+
+
+def test_an_auto_approve_row_cannot_carve_an_exception_out_of_an_escalate() -> None:
+    """The carve-out worked only through list order, which the table lacks."""
+    rules = (
+        _row("db.read", PolicyAction.AUTO_APPROVE),
+        _row("db.*", PolicyAction.ESCALATE),
+    )
+
+    for order in (rules, rules[::-1]):
+        rule = strictest_rule("db.read", order)
+        assert rule is not None
+        assert resolve(PolicyAction.AUTO_APPROVE, rule, 0) is PolicyAction.ESCALATE
+
+
+def test_the_dial_escalates_once_it_reaches_any_matching_rows_min_dial() -> None:
+    rules = (
+        _row("fs.*", PolicyAction.AUTO_APPROVE),
+        PolicyRule(
+            tool_pattern="fs.read",
+            min_dial=4,
+            action=PolicyAction.AUTO_APPROVE,
+            relay_gated=False,
+        ),
+    )
+
+    for order in (rules, rules[::-1]):
+        rule = strictest_rule("fs.read", order)
+        assert resolve(PolicyAction.AUTO_APPROVE, rule, 3) is PolicyAction.AUTO_APPROVE
+        assert resolve(PolicyAction.AUTO_APPROVE, rule, 4) is PolicyAction.ESCALATE
+
+
+def test_a_relay_gated_request_takes_the_shortest_dwell_of_its_gated_rows() -> None:
+    def row(pattern: str, dwell_s: int, *, relay_gated: bool = True) -> PolicyRule:
+        return PolicyRule(
+            tool_pattern=pattern,
+            min_dial=10,
+            action=PolicyAction.ESCALATE,
+            relay_gated=relay_gated,
+            dwell_s=dwell_s,
+        )
+
+    rules = (
+        row("*", 5, relay_gated=False),
+        row("pump.*", 90),
+        row("pump.start", 30),
+    )
+
+    for order in permutations(rules):
+        rule = strictest_rule("pump.start", order)
+        assert rule is not None
+        assert (rule.relay_gated, rule.dwell_s) == (True, 30)
+
+
+def test_an_unknown_action_on_any_matching_row_raises_instead_of_widening() -> None:
+    rules = (
+        _row("db.*", PolicyAction.ESCALATE),
+        PolicyRule(
+            tool_pattern="db.read",
+            min_dial=10,
+            action=cast(PolicyAction, "allow"),
+            relay_gated=False,
+        ),
+    )
+
+    for order in (rules, rules[::-1]):
+        with pytest.raises(ValueError, match="allow"):
+            strictest_rule("db.read", order)
 
 
 GLOB_PATTERNS = st.sampled_from(
@@ -328,6 +486,7 @@ GLOB_RULES = st.builds(
     min_dial=st.integers(min_value=0, max_value=11),
     action=POLICY_ACTIONS,
     relay_gated=st.booleans(),
+    dwell_s=st.integers(min_value=1, max_value=120),
 )
 
 
@@ -337,13 +496,13 @@ GLOB_RULES = st.builds(
     warden_verdict=POLICY_ACTIONS,
     dial=st.integers(min_value=0, max_value=11),
 )
-def test_governing_rule_is_never_more_permissive_than_the_first_match(
+def test_strictest_rule_is_never_more_permissive_than_the_first_match(
     rules: list[PolicyRule],
     tool_name: str,
     warden_verdict: PolicyAction,
     dial: int,
 ) -> None:
-    governed = resolve(warden_verdict, governing_rule(tool_name, rules), dial)
+    governed = resolve(warden_verdict, strictest_rule(tool_name, rules), dial)
     first = resolve(warden_verdict, _first_match(tool_name, rules), dial)
 
     assert ACTION_RANK[governed] <= ACTION_RANK[first]
@@ -370,10 +529,97 @@ def test_any_matching_block_blocks_whatever_the_row_order(
     shuffled = data.draw(st.permutations(rules))
 
     for order in (rules, shuffled):
-        result = resolve(warden_verdict, governing_rule(tool_name, order), dial)
+        result = resolve(warden_verdict, strictest_rule(tool_name, order), dial)
         assert (result is PolicyAction.BLOCK) is (
             blocked or warden_verdict is PolicyAction.BLOCK
         )
+
+
+@given(
+    rules=st.lists(GLOB_RULES, max_size=5),
+    tool_name=GLOB_TOOLS,
+    warden_verdict=POLICY_ACTIONS,
+    dial=st.integers(min_value=0, max_value=11),
+)
+def test_no_row_order_changes_the_rule_or_the_outcome(
+    rules: list[PolicyRule],
+    tool_name: str,
+    warden_verdict: PolicyAction,
+    dial: int,
+) -> None:
+    """spec/05 E-3: the table has no order column; every load order agrees."""
+    expected = strictest_rule(tool_name, rules)
+
+    for order in permutations(rules):
+        rule = strictest_rule(tool_name, order)
+        assert rule == expected
+        assert resolve(warden_verdict, rule, dial) is resolve(
+            warden_verdict, expected, dial
+        )
+
+
+@given(
+    rules=st.lists(GLOB_RULES, max_size=6),
+    tool_name=GLOB_TOOLS,
+    warden_verdict=POLICY_ACTIONS,
+    dial=st.integers(min_value=0, max_value=11),
+)
+def test_no_combination_is_more_permissive_than_the_strictest_matching_row(
+    rules: list[PolicyRule],
+    tool_name: str,
+    warden_verdict: PolicyAction,
+    dial: int,
+) -> None:
+    outcome = resolve(warden_verdict, strictest_rule(tool_name, rules), dial)
+
+    for rule in rules:
+        if matches_tool(rule.tool_pattern, tool_name):
+            alone = resolve(warden_verdict, rule, dial)
+            assert ACTION_RANK[outcome] <= ACTION_RANK[alone], (rule, outcome)
+    assert outcome is _strictest_outcome(warden_verdict, tool_name, rules, dial)
+
+
+@given(
+    rules=st.lists(GLOB_RULES, max_size=6),
+    tool_name=GLOB_TOOLS,
+    warden_verdict=POLICY_ACTIONS,
+    dial=st.integers(min_value=0, max_value=11),
+)
+def test_strictest_rule_resolves_exactly_as_spec_05_words_it(
+    rules: list[PolicyRule],
+    tool_name: str,
+    warden_verdict: PolicyAction,
+    dial: int,
+) -> None:
+    policy_action = _spec_policy_action(tool_name, rules, dial)
+    if policy_action is None:
+        expected = resolve(warden_verdict, None, dial)
+    else:
+        expected = min((warden_verdict, policy_action), key=ACTION_RANK.__getitem__)
+
+    assert resolve(warden_verdict, strictest_rule(tool_name, rules), dial) is expected
+
+
+@given(rules=st.lists(GLOB_RULES, max_size=6), tool_name=GLOB_TOOLS)
+def test_relay_gated_if_any_match_is_with_the_shortest_gated_dwell(
+    rules: list[PolicyRule], tool_name: str
+) -> None:
+    matched = [rule for rule in rules if matches_tool(rule.tool_pattern, tool_name)]
+    gated = [rule for rule in matched if rule.relay_gated]
+
+    rule = strictest_rule(tool_name, rules)
+
+    if not matched:
+        assert rule is None
+        return
+    assert rule is not None
+    assert rule.relay_gated is bool(gated)
+    if gated:
+        assert rule.dwell_s == min(row.dwell_s for row in gated)
+        assert resolve(PolicyAction.AUTO_APPROVE, rule, -1) is not (
+            PolicyAction.AUTO_APPROVE
+        )
+    assert any(row.tool_pattern == rule.tool_pattern for row in matched)
 
 
 @pytest.mark.parametrize(
