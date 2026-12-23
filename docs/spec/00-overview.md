@@ -4,6 +4,10 @@
 `vocab.py` added to the layout. AIR-1 stubs "the modules named in `spec/00`" and
 must also demonstrate `import airgap.vocab`, which wave 1 could not do while the
 frozen overview did not name the file.
+**v1.2 (2026-12-22), held question E-4:** invariant 2 called a device
+reset a peer of `link_lost` that is not "denied with a reason string",
+while `spec/01`, `spec/04`, `spec/05` and `DESIGN.md` F3 all record it as
+exactly that. Reworded to match them.
 **Owner:** Tomiwa Aluko
 
 ## What this is
@@ -56,9 +60,11 @@ stop and flag it rather than implementing it.
 2. **Fail closed, with the right verdict.** Loss of serial, broker crash,
    timeout, device reset, and unparseable frames all leave the relay **open** and
    release every blocked caller with a refusal. The *verdict* recorded differs and
-   the distinction matters for the audit trail: `link_lost`, `expired`, and
-   `denied`/`device_reset` are not interchangeable, and none of them is "denied
-   with a reason string" (`spec/05`).
+   the distinction matters for the audit trail: `link_lost` and `expired` are
+   verdicts in their own right and are never `denied` with a reason string
+   (`spec/05`). A device reset is the one system refusal that *is* a denial:
+   verdict `denied`, reason `device_reset`, `decided_by=system`, because a power
+   cycle is a denial and never a resumption (`spec/01` rule 5).
 3. **The autonomy dial is read-only to software.** The firmware reports `A0`;
    nothing in the system can set it. This is the point of the dial.
 4. **The Warden cannot approve what the policy engine blocks.** Deterministic

@@ -1,4 +1,13 @@
-# Broker API — FROZEN CONTRACT v1.1
+# Broker API — FROZEN CONTRACT v1.2
+
+> **v1.2 (2026-12-22), held questions E-1, E-2, E-4, L-1 and L-3.** E-2:
+> `PUT /policies/{pattern}` is audited as `policy_changed` before it takes
+> effect, and stored. L-1: ratified the request bounds the broker already
+> enforces, and said that every refusal reaches the actor as a `DENIED:` text
+> block. L-3: the inbound limit was keyed on `actor`, a string the caller
+> supplies, so any `agent` token holder could pass it by varying that string.
+> Added a ceiling and a cap no caller-chosen value can split. E-1 and E-4:
+> sibling sweep for `spec/02` v1.2 and `spec/00` v1.2.
 
 > **v1.1 (2026-08-23), plan review I3.** Added the `ui_ro` scope. The terminal
 > reader would otherwise have held a token that can rewrite the policy table.
@@ -48,7 +57,7 @@ Internal only. Not exposed to the network. The MCP server is the public face.
 
 Blocks. No server-side timeout by default; see *Timeouts* below. Returns as soon
 as the verdict exists -- for a relay-gated request that is before the dwell
-window closes, not after (`spec/02` Rule 4b step 2).
+window closes, and before the close is sent (`spec/02` Rule 4b step 1).
 
 ### There is no `/decide` endpoint
 
@@ -67,7 +76,7 @@ a request, for any `decided_by` value. Removing the endpoint removes the class.
 |---|---|---|
 | `human` | Supervisor, after Rule 4a | in-process |
 | `policy` / `warden_auto` | Policy engine, after resolution | in-process |
-| `system` (`expired`, `link_lost`, `device_reset`) | Broker timers and the Supervisor's safe state | in-process |
+| `system` (verdicts `expired`, `link_lost`; `denied` with reason `device_reset`) | Broker timers, the Supervisor's safe state, and the device's `boot` event | in-process |
 
 ### Token scopes
 
@@ -92,12 +101,28 @@ constrain. A reader needs to read. `PUT /policies/{pattern}` is therefore
 reachable **only** with `ui`, and a `ui_ro` token presented to it is rejected with
 `403` — not silently ignored, and not downgraded to a no-op.
 
+An accepted `PUT /policies/{pattern}` is audited as `policy_changed`
+(`spec/05`) with `updated_by` set to the scope, then written to the
+`policies` table, then applied. If the audit row or the write fails, the
+edit is refused with `503` and the live table is unchanged.
+
 Hardening:
 
 - Bind `127.0.0.1` only. Never `0.0.0.0`.
 - `POST /request_approval` requires `Content-Type: application/json` and rejects
   any request carrying an `Origin` header — no legitimate agent sends one, and it
   closes the simple-cross-origin path.
+- A `POST /request_approval` body over **256 KiB** is refused with `413` before
+  it is parsed. A request whose `actor`, `tool_name`, `tool_args` and
+  `justification` exceed **64 KiB** in `spec/05` canonical JSON, whose
+  `tool_name` exceeds **1 KiB** in UTF-8 once each `*`, `?` and `[` is
+  written as a one-character set (so its NEVER row fits the key), whose
+  `tool_args` nest objects or arrays deeper than **32** (the top-level object
+  is depth 1), or that carries a non-finite number, or a C0 control character
+  or text that is not valid Unicode in any string, is refused with `422`. A
+  refused request is never created, audited or armed, and touches no other
+  request. The bounds sit below every reader of `tool_args`, so nothing
+  accepted can fault the broker later.
 - The dashboard is a browser and **does** send `Origin`, so `ui`-scope routes
   check it against an allowlist instead of rejecting it, and `PUT /policies`
   additionally requires a double-submit CSRF token. v1.1's blanket `Origin`
@@ -138,6 +163,10 @@ Exactly one tool is exposed. Resist adding more.
 ```
 
 Returns a single text block: `"APPROVED: <reason>"` or `"DENIED: <reason>"`.
+Every refusal by the broker -- invalid or oversized arguments, the rate limit,
+or any other non-success status -- is returned as `DENIED: <reason>`, never as
+a tool error, which an actor would read as transient and retry. So is a
+success status whose body is not a JSON verdict.
 
 The description matters more than usual — it is the only thing telling the actor
 agent to call this *before* acting rather than after. Do not shorten it.
@@ -153,6 +182,8 @@ agent to call this *before* acting rather than after. Do not shorten it.
 | Relay dwell window | `policies.dwell_s`, default 60 s | the actuation window; there is no completion signal from the actor |
 | Arming dead time | 2 s, plus `btns == 0` observed | stops a press binding to a request the human never read |
 | Inbound request rate | 6/min per `tool_name` per actor | an agent retry loop must not be able to flood the queue |
+| Inbound ceiling | 30/min across every actor and tool, then `429` | `actor` is caller-supplied, so the row above alone bounds nothing a token holder cannot rename |
+| Pending cap | 20 requests awaiting a verdict, then `429` | bounds the queue, Warden calls and memory; refused before triage |
 | Ack timeout, device | 100 ms | see [`01-serial-protocol.md`](01-serial-protocol.md) |
 | Link loss | 3000 ms without a tick | safe state, all pending → `link_lost` |
 

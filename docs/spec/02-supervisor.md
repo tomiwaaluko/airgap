@@ -1,4 +1,10 @@
-# Supervisor — FROZEN CONTRACT v1.1
+# Supervisor — FROZEN CONTRACT v1.2
+
+> **v1.2 (2026-12-22), held question E-1.** Rule 4b's table listed the
+> close before the caller's release, against Rule 4a, the test list,
+> `spec/05`'s audit order and `DESIGN.md` 7.1b, which all resolve and
+> release first. The table, and the step the sentence below it names for
+> the verdict, now match them. No behaviour changed.
 
 > **v1.1 (2026-08-23), plan review C1.** The test obligations at the foot of this
 > document still described v1.1-of-`DESIGN.md` behaviour that Rules 4b and 4c
@@ -114,8 +120,8 @@ For a relay-gated request, after Rule 4a has written the audit row:
 
 | Step | Action |
 |---|---|
-| 1 | Send `relay(closed=True)` — the one Rule-4-gated command |
-| 2 | Return `approved` to the blocked MCP caller **immediately**; do not wait for the cycle to finish |
+| 1 | Return `approved` to the blocked MCP caller **immediately** -- Rule 4a has already written the audit row. Do not wait for the close or the cycle |
+| 2 | Send `relay(closed=True)` — the one Rule-4-gated command. A close that is refused or fails is audited (`relay_opened` with a fault, or `safe_state`); the verdict stays `approved` |
 | 3 | Start renewing with `relay_renew` every **3000 ms** |
 | 4 | Start the **dwell timer**: `policies.dwell_s`, default **60 s** |
 | 5 | On dwell expiry, send `relay(closed=False)` and stop renewing |
@@ -123,8 +129,8 @@ For a relay-gated request, after Rule 4a has written the audit row:
 | 7 | Observe `btns == 0` in a tick, then wait the 2 s dead time, then the next queued request may arm |
 
 Renewal **stops** on any of: dwell expiry, explicit open, safe state, or disarm.
-It does **not** stop on verdict — the verdict happens at step 2, well before the
-contact reopens. That was the v1.1 contradiction.
+It does **not** stop on verdict — Rule 4a records the verdict and step 1 returns
+it, well before the contact reopens. That was the v1.1 contradiction.
 
 The dwell is the actuation window: "you have 60 seconds to run the pump." There
 is no completion signal from the actor, deliberately — `DESIGN.md` D10 keeps the

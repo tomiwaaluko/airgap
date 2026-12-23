@@ -124,7 +124,7 @@ not mistake it for a trust boundary.)
 | **T1** | Agent genuinely misjudges: it believes a destructive action is correct | Human sees the action and its blast radius and can deny | Z2 intact. The rendering the human reads comes *from* Z2 — see N-T2 and the truncation note below |
 | **T2** | Prompt injection from Z5 drives the agent to attempt an unauthorised action | Injected text can make the agent *ask*; it cannot make a human *press* | Always, for escalated requests. **Not** for auto-approved ones — see N-T7 |
 | **T3** | Approval **input** spoofed or auto-clicked by code in the agent's environment | The buttons are on separate hardware with no software path. The verdict `decided_by=human` is settable only by the Supervisor after the Rule 4 interlock passes, and is unreachable over HTTP (D11) | Z2 intact |
-| **T4** | Runaway retry loop hammering the same action | Broker-side rate limit and dedup on `/request_approval` (not the serial rate limits, which throttle device frames); `NEVER` button blocks the class persistently | Always |
+| **T4** | Runaway retry loop hammering the same action | Broker-side rate limit, global ceiling and pending cap on `/request_approval` (not the serial rate limits, which throttle device frames); `NEVER` button blocks the class persistently | Always |
 | **T5** | Agent argues the Warden into granting broader authority | Deterministic policy resolves after the Warden and may only narrow (D6) | Always — this is the one guarantee that survives a fully compromised Z3 |
 | **T6** | Decision record edited by application code, an ORM bug, or a non-superuser | Hash chain plus DB-level UPDATE/DELETE rejection | **Not** against a Z2 superuser, who can drop the trigger and recompute the chain. See D9 |
 | **T7** | USB cable pulled while a request is pending | Bus-powered device loses power, relay coil de-energises, contact opens with no code running | Always, for cable pull specifically |
@@ -364,7 +364,7 @@ with enforcement already absent.
 
 There is no completion signal from the actor — D10 keeps the tool surface to one
 call, deliberately — so a bounded actuation window is the honest mechanism:
-*"you have 60 seconds to run the pump."* The MCP caller is released at step 2 of
+*"you have 60 seconds to run the pump."* The MCP caller is released at step 1 of
 the cycle, as soon as the verdict is durable, not when the dwell ends; making an
 agent wait 60 s for a lamp would be a worse trade than the small window in which
 the verdict is known and the contact is still closing.
@@ -590,6 +590,7 @@ sequenceDiagram
 | F11 | Clock skew, device vs host | — | `t` fields misaligned | Host timestamps authoritatively; device `t` is diagnostic | None |
 | F12 | Dashboard or a local process attempts to resolve a request | No such route exists | 404. Nothing to reject because nothing accepts | D11 — the endpoint was removed, not hardened | None while Z2 is intact; void under N-T2 |
 | F13 | Host stops renewing mid-dwell (GC pause, load) | `lease_expired` | Contact opens early. Verdict stays `approved`; the actuation window was cut short | Renew at 3 s against a 10 s lease — three missed renewals before expiry | Actor is not told the window closed early. D10 gives it no channel |
+| F15 | Wire drain wedged while the port is still read | Not detected: the watchdog counts ticks that have *arrived* (F-1 fix), so the link looks up | Presses, approve and deny alike, are not handled; the armed request waits for expiry; `/health` says `up` | Relay cycles are host-timed and end on dwell; a press handled late is refused by condition 5's 30 s proof; expiry bounds the wait | Availability, and the verdict reads `expired` instead of a fault. Counting *handled* ticks instead would let a request flood release requests as `link_lost` (F-1) |
 | F14 | `lease_expired` arrives with no armed request | Event handler | Audited, contact confirmed open, nothing else touched | Rule 4c scoping | None — the earlier bug where a stray event could deny a queued request is closed |
 
 F10 and F2 deserve emphasis. F10 because a welded relay defeats G4 invisibly. F2
@@ -605,7 +606,7 @@ What the human perceives, and what it means.
 | System state | LED | Flag | Tone | LCD |
 |---|---|---|---|---|
 | Idle, no pending request | off | down | — | `AIRGAP READY` / dial level |
-| **Auto-approved** | **off — unchanged** | down | — | action, briefly |
+| **Auto-approved** | **off — unchanged** | unchanged | — | action, briefly, and only while no request is armed, queued or in triage and the frame can be written at once; otherwise nothing |
 | Pending, low risk | amber | up | `alert` ×1 | action / blast radius |
 | Pending, high risk | red | up | `alert` ×3 | short code + `SEE READER` |
 | Approved by human | green, 2 s | down | `ok` ×2 | `APPROVED` |
@@ -623,6 +624,13 @@ Principles:
   principle exists to prevent.
 - **Auto-approvals are visually silent.** LCD only. If the device lights up for
   things nobody needs to see, the signal that matters gets discounted.
+- **An auto-approval never repaints a request a human is deciding.** With the
+  flag up for request A, an LCD naming auto-approved B binds a press to A while
+  the screen describes B. And because `spec/02` Rule 3 drops a third LCD frame
+  within a second, arming waits one second after an auto-approval's LCD write,
+  so the armed request's own display is never the frame dropped. An
+  auto-approval's LCD that Rule 3 would queue is not sent at all: written
+  later, it could land on a request armed in the meantime.
 - **The device alerts once per request; it never nags.** A pattern may contain
   several beeps (`alert` ×3 is one alert), but the device does not re-alert on a
   timer. A device that keeps beeping gets muted, and a muted safety device is
@@ -666,7 +674,7 @@ distinguished by `alert` ×3 and red rather than by text.
 | NF11 | Relay lease renewal / expiry | `relay_renew` every 3 s, expire at 10 s, **fixed not tunable** | D8; bounds F2. Three missed renewals before expiry |
 | NF13 | Relay dwell window | `policies.dwell_s`, default 60 s | D8b. The actuation window; there is no completion signal from the actor |
 | NF14 | MCP caller release | at verdict, not at dwell end | An agent must not wait 60 s for a lamp |
-| NF12 | Inbound request rate limit | 6/min per `tool_name` per actor, then reject | T4; the serial rate limits do not bound this |
+| NF12 | Inbound request rate limit | 6/min per `tool_name` per actor; 30/min overall; 20 pending; then reject | T4; the serial rate limits do not bound this, and `actor` is caller-supplied |
 
 ---
 
