@@ -8,6 +8,7 @@ from typing import Any
 
 import httpx
 import pytest
+from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from rich.console import Console
 from test_broker import (
@@ -326,11 +327,85 @@ async def _live_run_keeps_long_tool_args_and_literal_markup() -> None:
         with pytest.raises(_StopWatch):
             await watcher.run()
         exported = live.export_text()
-        assert "".join(ch for ch in exported if ch == "W") == long_arg
+        code_ws = str(armed["short_code"]).count("W")
+        assert exported.count("W") - code_ws == len(long_arg)
         assert hijack in exported
         assert max((len(line) for line in exported.splitlines()), default=0) <= 40
     finally:
         await _finish(harness, armed, task, inner, agent)
+
+
+def test_policy_fallback_prefers_matching_block_behind_broader_row() -> None:
+    _run(_policy_fallback_prefers_block())
+
+
+async def _policy_fallback_prefers_block() -> None:
+    app = FastAPI()
+
+    @app.get("/pending")
+    async def pending() -> dict[str, object]:
+        return {
+            "link": "up",
+            "armed": {
+                "request_id": "a91f3c2e",
+                "actor": "claude-code/session-4f2a",
+                "tool_name": "db.drop_table",
+                "tool_args": {"table": "users_backup"},
+                "justification": "cleanup",
+                "risk_class": "high",
+                "short_code": "ABCD",
+                "relay_gated": False,
+                "reasoning": "blocked",
+                "dial": 5,
+                "elapsed_s": 1,
+                "policy": None,
+            },
+            "queue": [],
+        }
+
+    @app.get("/policies")
+    async def policies() -> dict[str, object]:
+        return {
+            "policies": [
+                {
+                    "tool_pattern": "db.*",
+                    "min_dial": 10,
+                    "action": "auto_approve",
+                    "relay_gated": False,
+                    "dwell_s": 60,
+                },
+                {
+                    "tool_pattern": "db.drop_table",
+                    "min_dial": 0,
+                    "action": "block",
+                    "relay_gated": False,
+                    "dwell_s": 60,
+                },
+            ]
+        }
+
+    @app.get("/audit")
+    async def audit() -> dict[str, object]:
+        return {"events": []}
+
+    @app.get("/health")
+    async def health() -> dict[str, object]:
+        return {"ok": True, "link": "up", "pending": 1}
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://127.0.0.1",
+    ) as inner:
+        watcher = Watcher(
+            broker_url="http://127.0.0.1",
+            token="ui-ro-test",
+            http_client=GetOnlyClient(inner, token="ui-ro-test"),
+        )
+        snapshot = await watcher.tick()
+
+    assert snapshot.policy is not None
+    assert snapshot.policy["tool_pattern"] == "db.drop_table"
+    assert snapshot.policy["action"] == "block"
 
 
 def test_cli_watch_requires_ui_ro_token(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -18,6 +18,7 @@ from rich.table import Table
 from rich.text import Text
 
 from airgap.policy import matches_tool
+from airgap.vocab import PolicyAction
 
 DEFAULT_BROKER_URL = "http://127.0.0.1:8741"
 POLL_INTERVAL_S = 1.0
@@ -183,10 +184,11 @@ class Watcher:
             queue_depth = health_pending
         link = _as_str(pending.get("link")) or _as_str(health.get("link")) or "down"
         tool_args = _as_dict(armed.get("tool_args") if armed else None)
-        tool_name = sanitize(_as_str(armed.get("tool_name") if armed else None))
+        raw_tool_name = _as_str(armed.get("tool_name") if armed else None)
+        tool_name = sanitize(raw_tool_name)
         policy = _as_optional_dict(armed.get("policy") if armed else None)
         if policy is None and armed is not None:
-            policy = _match_policy(tool_name, policies)
+            policy = _match_policy(raw_tool_name, policies)
         reasoning = sanitize(_as_str(armed.get("reasoning") if armed else None))
         if not reasoning:
             reasoning = sanitize(
@@ -295,13 +297,18 @@ def _match_policy(
     rows = payload.get("policies")
     if not isinstance(rows, list):
         return None
+    first: dict[str, object] | None = None
     for raw in rows:
         if not isinstance(raw, dict):
             continue
         pattern = raw.get("tool_pattern")
-        if isinstance(pattern, str) and matches_tool(pattern, tool_name):
+        if not (isinstance(pattern, str) and matches_tool(pattern, tool_name)):
+            continue
+        if raw.get("action") == PolicyAction.BLOCK:
             return cast(dict[str, object], raw)
-    return None
+        if first is None:
+            first = cast(dict[str, object], raw)
+    return first
 
 
 def _reasoning_from_audit(payload: Mapping[str, object], request_id: str) -> str:

@@ -5,20 +5,37 @@ from __future__ import annotations
 import asyncio
 import io
 import os
+import random
 import sys
+import threading
 from collections import deque
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Iterator, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 from alembic import command
 from alembic.config import Config
+from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select, text
+from sqlalchemy.dialects import postgresql
+from sqlalchemy.dialects.postgresql import Insert
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.sql.elements import TextClause
+from test_supervisor import AutoAckTransport, Clock
 
-from airgap.broker import Broker
+from airgap.broker import (
+    MAX_TOOL_PATTERN_BYTES,
+    ApprovalIn,
+    Broker,
+    RequestStore,
+    create_app,
+)
 from airgap.models import AuditLog, Policy, Request, database_url, session_factory
 from airgap.models import engine as application_engine
+from airgap.policy import PolicyRule, governing_rule, literal_pattern, resolve
+from airgap.protocol import ButtonEvent, TickEvent
 from airgap.supervisor import Supervisor
 from airgap.transport import MockTransport
 from airgap.vocab import AuditEvent, DecidedBy, PolicyAction, Verdict
@@ -31,6 +48,8 @@ if str(SCRIPTS) not in sys.path:
 
 import run_broker  # noqa: E402
 import seed_demo  # noqa: E402
+
+_UI_ORIGIN = "http://127.0.0.1:5173"
 
 
 class _NoModel:
@@ -392,3 +411,533 @@ def test_seed_makes_search_decision_history_return_rows(
     buf2 = io.StringIO()
     assert seed_demo.run_seed(stdout=buf2) == 0
     assert "already present" in buf2.getvalue()
+
+
+def _policy(
+    pattern: str, action: PolicyAction, *, min_dial: int = 0, relay_gated: bool = False
+) -> PolicyRule:
+    return PolicyRule(
+        tool_pattern=pattern,
+        min_dial=min_dial,
+        action=action,
+        relay_gated=relay_gated,
+    )
+
+
+def test_a_written_never_block_survives_a_restart_behind_a_broader_row(
+    empty_demo_tables: None,
+) -> None:
+    """DESIGN §12 Q1 and E-3: reloaded in whatever order Postgres returns it."""
+    write = run_broker.policy_writer(session_factory())
+    write(_policy("db.*", PolicyAction.AUTO_APPROVE, min_dial=11), "ui")
+    write(_policy("db.drop_*", PolicyAction.ESCALATE, relay_gated=True), "seed")
+    write(_policy("db.drop_table", PolicyAction.BLOCK), "system")
+    write(_policy("db.drop_*", PolicyAction.BLOCK, relay_gated=True), "system")
+
+    with session_factory()() as session:
+        rules, _ = run_broker.load_demo_state(session)
+        stored = session.get(Policy, "db.drop_*")
+        assert stored is not None
+        assert (stored.action, stored.relay_gated, stored.updated_by) == (
+            PolicyAction.BLOCK.value,
+            True,
+            "system",
+        )
+        assert stored.updated_at is not None
+
+    assert sorted(rule.tool_pattern for rule in rules) == [
+        "db.*",
+        "db.drop_*",
+        "db.drop_table",
+    ]
+    for order in (rules, rules[::-1]):
+        for tool_name in ("db.drop_table", "db.drop_users"):
+            rule = governing_rule(tool_name, order)
+            for dial in range(11):
+                assert resolve(PolicyAction.AUTO_APPROVE, rule, dial) is (
+                    PolicyAction.BLOCK
+                ), (tool_name, dial)
+        assert (
+            resolve(PolicyAction.AUTO_APPROVE, governing_rule("db.read", order), 0)
+            is PolicyAction.AUTO_APPROVE
+        )
+
+
+class _RecordingSession:
+    def __init__(self, executed: list[object]) -> None:
+        self._executed = executed
+
+    def __enter__(self) -> _RecordingSession:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+    def begin(self) -> _RecordingSession:
+        return self
+
+    def execute(self, statement: object) -> None:
+        self._executed.append(statement)
+
+
+def test_live_broker_wires_the_policy_write_through(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    executed: list[object] = []
+    captured: dict[str, object] = {}
+
+    def fake_create_app(**kwargs: object) -> object:
+        captured.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(run_broker, "require_serial_port", lambda: "COM-TEST")
+    monkeypatch.setattr(
+        run_broker,
+        "tokens_from_env",
+        lambda: {"agent": "a", "ui": "u", "ui_ro": "r"},
+    )
+    monkeypatch.setattr(run_broker, "database_url", lambda: "")
+    monkeypatch.setattr(
+        run_broker, "SerialTransport", lambda port: _QueuedBootTransport([_BOOT])
+    )
+    monkeypatch.setattr(
+        run_broker, "session_factory", lambda: lambda: _RecordingSession(executed)
+    )
+    monkeypatch.setattr(
+        run_broker, "load_demo_state", lambda session: ([], RequestStore())
+    )
+    monkeypatch.setattr(run_broker, "warden_from_env", lambda *a, **k: object())
+    monkeypatch.setattr(run_broker, "Supervisor", lambda transport: object())
+    monkeypatch.setattr(run_broker, "create_app", fake_create_app)
+    monkeypatch.setattr(run_broker, "run", lambda app, port: None)
+
+    assert run_broker.run_broker(stdout=io.StringIO()) == 0
+
+    write = captured["on_policy_write"]
+    assert callable(write)
+    write(_policy("db.drop_table", PolicyAction.BLOCK), "system")
+    assert len(executed) == 2
+    timeouts, statement = executed
+    assert isinstance(timeouts, TextClause)
+    compiled_timeouts = timeouts.compile(dialect=postgresql.dialect())
+    sql = " ".join(str(compiled_timeouts).split())
+    assert "set_config('lock_timeout', %(lock_timeout)s, true)" in sql
+    assert "set_config('statement_timeout', %(statement_timeout)s, true)" in sql
+    assert compiled_timeouts.params == {
+        "lock_timeout": f"{run_broker.POLICY_WRITE_LOCK_TIMEOUT_MS}ms",
+        "statement_timeout": f"{run_broker.POLICY_WRITE_STATEMENT_TIMEOUT_MS}ms",
+    }
+    assert 0 < run_broker.POLICY_WRITE_LOCK_TIMEOUT_MS
+    assert run_broker.POLICY_WRITE_LOCK_TIMEOUT_MS < (
+        run_broker.POLICY_WRITE_STATEMENT_TIMEOUT_MS
+    )
+    assert run_broker.POLICY_WRITE_STATEMENT_TIMEOUT_MS <= 500
+    assert isinstance(statement, Insert)
+    compiled = statement.compile(dialect=postgresql.dialect())
+    params = compiled.params
+    assert (params["tool_pattern"], params["action"], params["updated_by"]) == (
+        "db.drop_table",
+        PolicyAction.BLOCK.value,
+        "system",
+    )
+    assert str(compiled).endswith(
+        "ON CONFLICT (tool_pattern) DO UPDATE SET action = excluded.action, "
+        "updated_at = excluded.updated_at, updated_by = excluded.updated_by"
+    )
+
+
+def test_rerunning_the_seed_keeps_a_persisted_never_block(
+    empty_demo_tables: None,
+) -> None:
+    """A re-seed merged its rows over the table and turned a NEVER back to escalate.
+
+    DESIGN §12 Q1 makes NEVER persist; a demo script is not a way around it.
+    A seed row that is missing is still put back.
+    """
+    assert seed_demo.run_seed(stdout=io.StringIO()) == 0
+    write = run_broker.policy_writer(session_factory())
+    write(_policy("db.drop_*", PolicyAction.BLOCK), "system")
+    write(_policy("pump.start", PolicyAction.BLOCK, relay_gated=True), "system")
+    with session_factory()() as session, session.begin():
+        shell = session.get(Policy, "shell.exec")
+        assert shell is not None
+        session.delete(shell)
+
+    buf = io.StringIO()
+    assert seed_demo.run_seed(stdout=buf) == 0
+    assert "already present" in buf.getvalue()
+
+    with session_factory()() as session:
+        rows = {row.tool_pattern: row for row in session.scalars(select(Policy))}
+    assert {pattern: (row.action, row.updated_by) for pattern, row in rows.items()} == {
+        "db.drop_*": (PolicyAction.BLOCK.value, "system"),
+        "pump.start": (PolicyAction.BLOCK.value, "system"),
+        "shell.exec": (PolicyAction.BLOCK.value, seed_demo.UPDATED_BY),
+    }
+    assert rows["pump.start"].relay_gated is True
+
+
+def _stored_policy(pattern: str, **fields: object) -> None:
+    with session_factory()() as session, session.begin():
+        session.add(
+            Policy(
+                tool_pattern=pattern,
+                updated_at=datetime.now(UTC),
+                updated_by="ui",
+                **fields,
+            )
+        )
+
+
+def _db_broker(policies: Sequence[PolicyRule]) -> tuple[Broker, object]:
+    clock = Clock()
+    app = create_app(
+        supervisor=Supervisor(AutoAckTransport(), clock=clock),
+        warden=Warden(_StubClient(), _StubSession()),
+        on_audit=lambda *_a: None,
+        clock=clock,
+        policies=policies,
+        origin_allowlist=(_UI_ORIGIN,),
+        csrf_secret="csrf-test",
+        on_policy_write=run_broker.policy_writer(session_factory()),
+    )
+    return app.state.broker, app
+
+
+async def _press_never_on(broker: Broker, tool_name: str) -> None:
+    """Escalate one request for `tool_name` and answer it NEVER at the device."""
+    await broker.on_event(
+        TickEvent(dial=0, relay=False, armed=False, lease_ms=0, btns=0, t=100)
+    )
+    await broker.pump()
+    task = asyncio.create_task(
+        broker.request_approval(
+            ApprovalIn(
+                actor="claude-code/session-4f2a",
+                tool_name=tool_name,
+                tool_args={},
+                justification="persistence test",
+            )
+        )
+    )
+    for _ in range(200):
+        if broker.armed_id is not None:
+            break
+        await asyncio.sleep(0)
+    request_id = broker.armed_id
+    assert request_id is not None
+    await broker.on_event(
+        TickEvent(dial=0, relay=False, armed=True, lease_ms=0, btns=0, t=10_100)
+    )
+    await broker.on_event(ButtonEvent(which="never", req=request_id, t=10_150))
+    out = await asyncio.wait_for(task, timeout=5)
+    assert (out.verdict, out.decided_by) == (Verdict.DENIED, DecidedBy.HUMAN)
+
+
+@pytest.mark.parametrize(
+    "in_memory",
+    [
+        (),
+        (_policy("pump.start", PolicyAction.ESCALATE),),
+    ],
+    ids=("row_missing", "row_stale"),
+)
+def test_never_from_a_broker_with_a_stale_table_keeps_the_stored_settings(
+    empty_demo_tables: None,
+    in_memory: tuple[PolicyRule, ...],
+) -> None:
+    """The write-through stored the broker's whole row, read at its startup.
+
+    A row added or changed in the table since then lost its `relay_gated`,
+    `dwell_s` and `min_dial` to the broker's stale copy or to the defaults.
+    NEVER decides only the action.
+    """
+    _stored_policy(
+        "pump.start",
+        min_dial=5,
+        action=PolicyAction.ESCALATE.value,
+        relay_gated=True,
+        dwell_s=120,
+    )
+    broker, _ = _db_broker(in_memory)
+
+    async def scenario() -> None:
+        await broker.startup()
+        await _press_never_on(broker, "pump.start")
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        broker.close()
+
+    with session_factory()() as session:
+        stored = session.get(Policy, "pump.start")
+        assert stored is not None
+        assert (
+            stored.action,
+            stored.updated_by,
+            stored.relay_gated,
+            stored.dwell_s,
+            stored.min_dial,
+        ) == (PolicyAction.BLOCK.value, "system", True, 120, 5)
+
+
+def test_an_out_of_range_edit_cannot_stop_never_surviving_a_restart(
+    empty_demo_tables: None,
+) -> None:
+    """An unbounded `min_dial` reached the NEVER write-through and Postgres refused it.
+
+    After the restart the tool was back on its stored auto_approve row.
+    """
+    _stored_policy(
+        "db.drop_table",
+        min_dial=10,
+        action=PolicyAction.AUTO_APPROVE.value,
+        relay_gated=False,
+        dwell_s=60,
+    )
+    with session_factory()() as session:
+        rules, _ = run_broker.load_demo_state(session)
+    broker, app = _db_broker(rules)
+
+    async def scenario() -> None:
+        await broker.startup()
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://127.0.0.1"
+        ) as client:
+            put = await client.put(
+                "/policies/db.drop_table",
+                json={
+                    "action": "auto_approve",
+                    "min_dial": 100_000,
+                    "relay_gated": False,
+                    "dwell_s": 100_000,
+                },
+                headers={
+                    "Authorization": f"Bearer {broker.tokens_by_scope['ui']}",
+                    "Origin": _UI_ORIGIN,
+                    "X-CSRF-Token": "csrf-test",
+                },
+            )
+        assert put.status_code == 422
+        await _press_never_on(broker, "db.drop_table")
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        broker.close()
+
+    with session_factory()() as session:
+        reloaded, _ = run_broker.load_demo_state(session)
+    rule = governing_rule("db.drop_table", reloaded)
+    for dial in range(11):
+        assert resolve(PolicyAction.AUTO_APPROVE, rule, dial) is PolicyAction.BLOCK
+
+
+def _sqlstate(exc: BaseException | None) -> object:
+    args = getattr(getattr(exc, "orig", None), "args", ())
+    if args and isinstance(args[0], dict):
+        return args[0].get("C")
+    return None
+
+
+def _write_behind_a_held_row_lock(
+    write: object,
+) -> tuple[bool, BaseException | None]:
+    """Run one NEVER write while another transaction holds the row it updates.
+
+    Returns whether the write was still waiting after 5 s, and what it raised.
+    The lock is released either way, so a write that waited still finishes.
+    """
+    assert callable(write)
+    outcome: list[BaseException | None] = []
+
+    def attempt() -> None:
+        try:
+            write(_policy("db.drop_table", PolicyAction.BLOCK), "system")
+        except Exception as exc:
+            outcome.append(exc)
+        else:
+            outcome.append(None)
+
+    holder = session_factory()()
+    thread = threading.Thread(target=attempt, daemon=True)
+    try:
+        holder.execute(
+            select(Policy)
+            .where(Policy.tool_pattern == "db.drop_table")
+            .with_for_update()
+        )
+        thread.start()
+        thread.join(timeout=5)
+        waited = thread.is_alive()
+    finally:
+        holder.rollback()
+        holder.close()
+    thread.join(timeout=30)
+    assert not thread.is_alive()
+    return waited, outcome[0]
+
+
+def _stored_action(pattern: str) -> object:
+    with session_factory()() as session:
+        stored = session.get(Policy, pattern)
+        return None if stored is None else stored.action
+
+
+def test_a_never_write_behind_a_held_row_lock_fails_fast_and_a_retry_stores_it(
+    empty_demo_tables: None,
+) -> None:
+    """The write runs on the event loop, inside the press, before the disarm.
+
+    With no lock timeout, a row lock held by any other session stopped the
+    whole loop there: no disarm, no ticks handled, no lease renewal. The
+    write must fail instead, and be stored by a later retry.
+    """
+    _stored_policy(
+        "db.drop_table",
+        min_dial=0,
+        action=PolicyAction.ESCALATE.value,
+        relay_gated=False,
+        dwell_s=60,
+    )
+    write = run_broker.policy_writer(session_factory())
+
+    waited, raised = _write_behind_a_held_row_lock(write)
+
+    assert not waited, "the NEVER write waited on a held row lock"
+    assert isinstance(raised, DBAPIError), raised
+    assert _sqlstate(raised) == "55P03", raised
+    assert _stored_action("db.drop_table") == PolicyAction.ESCALATE.value
+    write(_policy("db.drop_table", PolicyAction.BLOCK), "system")
+    assert _stored_action("db.drop_table") == PolicyAction.BLOCK.value
+
+
+def test_the_statement_timeout_bounds_a_never_write_on_its_own(
+    empty_demo_tables: None,
+) -> None:
+    """The statement timeout still fires when the lock timeout would not."""
+    _stored_policy(
+        "db.drop_table",
+        min_dial=0,
+        action=PolicyAction.ESCALATE.value,
+        relay_gated=False,
+        dwell_s=60,
+    )
+    write = run_broker.policy_writer(
+        session_factory(), lock_timeout_ms=60_000, statement_timeout_ms=200
+    )
+
+    waited, raised = _write_behind_a_held_row_lock(write)
+
+    assert not waited, "the NEVER write outlived its statement timeout"
+    assert isinstance(raised, DBAPIError), raised
+    assert _sqlstate(raised) == "57014", raised
+    assert _stored_action("db.drop_table") == PolicyAction.ESCALATE.value
+
+
+def _incompressible_tool_name(pattern_bytes: int, *, seed: int) -> str:
+    """Random text, glob metacharacters included, whose NEVER pattern fills
+    exactly `pattern_bytes` bytes of UTF-8."""
+    rng = random.Random(seed)
+    alphabet = [chr(code) for code in range(0x21, 0x7F)] + [
+        "\u00e9",
+        "\u4e2d",
+        "\U0001f600",
+    ]
+    name = ""
+    size = 0
+    while True:
+        char = rng.choice(alphabet)
+        width = len(literal_pattern(char).encode("utf-8"))
+        if size + width > pattern_bytes - 4:
+            break
+        name += char
+        size += width
+    name += "a" * (pattern_bytes - size)
+    assert len(literal_pattern(name).encode("utf-8")) == pattern_bytes
+    return name
+
+
+def test_the_longest_accepted_tool_name_has_a_storable_never_row(
+    empty_demo_tables: None,
+) -> None:
+    """A few KB of incompressible `tool_name` made the NEVER row unstorable.
+
+    PostgreSQL refused its primary-key entry ("index row size ... exceeds
+    btree version 4 maximum 2704"), so the block held only until a restart.
+    The request bound keeps every accepted name's NEVER row storable.
+    """
+    oversized = _incompressible_tool_name(4000, seed=7)
+    write = run_broker.policy_writer(session_factory())
+    with pytest.raises(DBAPIError, match="index row size"):
+        write(_policy(literal_pattern(oversized), PolicyAction.BLOCK), "system")
+    with pytest.raises(ValueError, match="too large to record"):
+        ApprovalIn(
+            actor="claude-code/session-4f2a",
+            tool_name=oversized,
+            tool_args={},
+            justification="persistence test",
+        )
+
+    longest = _incompressible_tool_name(MAX_TOOL_PATTERN_BYTES, seed=11)
+    broker, _ = _db_broker(())
+
+    async def scenario() -> None:
+        await broker.startup()
+        await _press_never_on(broker, longest)
+        await broker.pump()
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        broker.close()
+
+    assert _stored_action(literal_pattern(longest)) == PolicyAction.BLOCK.value
+    with session_factory()() as session:
+        reloaded, _ = run_broker.load_demo_state(session)
+    rule = governing_rule(longest, reloaded)
+    for dial in range(11):
+        assert resolve(PolicyAction.AUTO_APPROVE, rule, dial) is PolicyAction.BLOCK
+
+
+def test_the_seed_reports_the_policies_table_it_leaves(
+    empty_demo_tables: None,
+) -> None:
+    """Seeding inserts only missing rows, so it cannot vouch for the table.
+
+    It printed "no auto_approve rows; relay_gated is escalate" whatever the
+    table held, including after a NEVER or a hand-added row changed it.
+    """
+    buf = io.StringIO()
+    assert seed_demo.run_seed(stdout=buf) == 0
+    first = buf.getvalue()
+    assert "the table holds 3 rows" in first
+    assert "auto_approve rows: none" in first
+    assert "relay_gated rows: pump.start (escalate)" in first
+
+    write = run_broker.policy_writer(session_factory())
+    write(_policy("pump.start", PolicyAction.BLOCK, relay_gated=True), "system")
+    _stored_policy(
+        "db.*",
+        min_dial=11,
+        action=PolicyAction.AUTO_APPROVE.value,
+        relay_gated=False,
+        dwell_s=60,
+    )
+    _stored_policy(
+        "lamp.on",
+        min_dial=0,
+        action=PolicyAction.AUTO_APPROVE.value,
+        relay_gated=True,
+        dwell_s=60,
+    )
+
+    buf = io.StringIO()
+    assert seed_demo.run_seed(stdout=buf) == 0
+    second = buf.getvalue()
+    assert "no auto_approve rows" not in second
+    assert "relay_gated is escalate" not in second
+    assert "the table holds 5 rows" in second
+    assert "auto_approve rows: db.*, lamp.on" in second
+    assert "relay_gated rows: lamp.on (auto_approve), pump.start (block)" in second

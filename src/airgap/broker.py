@@ -28,7 +28,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from airgap.policy import PolicyRule, matches_tool, resolve
+from airgap.policy import PolicyRule, governing_rule, literal_pattern, resolve
 from airgap.protocol import (
     ArmCommand,
     BootEvent,
@@ -66,10 +66,15 @@ DEFAULT_EXPIRY_S = 30 * 60
 RATE_LIMIT = 6
 RATE_WINDOW_S = 60.0
 ARM_DEAD_TIME_S = 2.0
+LCD_WINDOW_S = 1.0
 SHORT_CODE_LEN = 4
 MAX_TOOL_ARGS_DEPTH = 32
 MAX_RECORD_BYTES = 64 * 1024
 MAX_BODY_BYTES = 4 * MAX_RECORD_BYTES
+MAX_TOOL_PATTERN_BYTES = 1024
+SMALLINT_MIN = -32_768
+SMALLINT_MAX = 32_767
+POLICY_WRITE_RETRY_S = 5.0
 _SHORT_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 _CSRF_COOKIE = "airgap_csrf"
 _CSRF_HEADER = "x-csrf-token"
@@ -223,6 +228,22 @@ class ApprovalIn(BaseModel):
     def _plain_text(cls, value: str) -> str:
         return _check_text(value)
 
+    @field_validator("tool_name")
+    @classmethod
+    def _blockable_name(cls, value: str) -> str:
+        """A NEVER on this tool must be storable, or it is lost on restart.
+
+        `policies.tool_pattern` is the primary key, and PostgreSQL refuses a
+        btree entry over 2704 bytes. A few KB of incompressible `tool_name`
+        made the NEVER row unstorable: the block held in memory only, and
+        after a restart the tool was back on its stored row, auto_approve
+        included. The bound counts the escaped pattern NEVER writes, in UTF-8,
+        so it holds for every name, and sits far below the index limit.
+        """
+        if len(literal_pattern(value).encode("utf-8")) > MAX_TOOL_PATTERN_BYTES:
+            raise ValueError("tool_name is too large to record as a policy pattern")
+        return value
+
     @field_validator("tool_args")
     @classmethod
     def _json_values(cls, value: dict[str, object]) -> dict[str, object]:
@@ -263,10 +284,16 @@ class ApprovalOut(BaseModel):
 
 
 class PolicyUpdate(BaseModel):
+    """`min_dial` and `dwell_s` are smallint columns in spec/05.
+
+    Unbounded, an edit the table cannot hold sat in the live table, and a
+    NEVER pressed on that row could not be stored.
+    """
+
     action: PolicyAction
-    min_dial: int
+    min_dial: int = Field(ge=SMALLINT_MIN, le=SMALLINT_MAX)
     relay_gated: bool = False
-    dwell_s: int = 60
+    dwell_s: int = Field(default=60, ge=SMALLINT_MIN, le=SMALLINT_MAX)
 
 
 class Broker:
@@ -287,6 +314,7 @@ class Broker:
         csrf_secret: str | None = None,
         tokens: Mapping[str, str] | None = None,
         triage_executor: Executor | None = None,
+        on_policy_write: Callable[[PolicyRule, str], None] | None = None,
     ) -> None:
         self.supervisor = supervisor
         self._warden = warden
@@ -295,6 +323,7 @@ class Broker:
             max_workers=1, thread_name_prefix="airgap-warden"
         )
         self._on_audit = on_audit
+        self._on_policy_write = on_policy_write
         self._clock = clock
         self._dial = dial
         self._origin_allowlist = tuple(origin_allowlist)
@@ -325,6 +354,9 @@ class Broker:
         self._arm_lock = asyncio.Lock()
         self._started = False
         self._hold_arm_until = 0.0
+        self._never_requests: set[str] = set()
+        self._unwritten_blocks: dict[str, PolicyRule] = {}
+        self._block_write_retry_at = 0.0
         self.audit_events: list[tuple[str, str | None, object]] = []
         self._install_supervisor_hooks()
 
@@ -360,6 +392,24 @@ class Broker:
         name = str(event)
         self.audit_events.append((name, request_id, payload))
         self._on_audit(name, request_id, payload)
+        if (
+            name == AuditEvent.BUTTON
+            and request_id is not None
+            and isinstance(payload, Mapping)
+        ):
+            self._note_press(request_id, payload.get("which"))
+
+    def _note_press(self, request_id: str, which: object) -> None:
+        """Only the press that resolves a request may make it NEVER.
+
+        A NEVER press whose `resolved` row failed to record left the mark in
+        place, and the next press on that request, a plain DENY, blocked the
+        tool. Every audited press replaces the last one's mark.
+        """
+        if which == "never":
+            self._never_requests.add(request_id)
+        else:
+            self._never_requests.discard(request_id)
 
     async def startup(self) -> None:
         """Disarm, open the relay, and refuse any inherited pending rows."""
@@ -381,10 +431,12 @@ class Broker:
             )
 
     async def pump(self) -> None:
-        """Advance watchdog, expiry, and FIFO arming from the injected clock."""
+        """Advance watchdog, expiry, FIFO arming and NEVER retries from the clock."""
         await self.supervisor.check_watchdog()
         await self._expire_due()
         await self._try_arm_next()
+        if self._unwritten_blocks and self._clock() >= self._block_write_retry_at:
+            self._write_blocks(list(self._unwritten_blocks))
 
     async def on_event(self, ev: Event) -> None:
         if isinstance(ev, BootEvent):
@@ -393,8 +445,6 @@ class Broker:
         if isinstance(ev, TickEvent):
             self._dial = ev.dial
         await self.supervisor.on_event(ev)
-        if isinstance(ev, ButtonEvent) and ev.which in {"deny", "never"}:
-            self._on_human_deny(ev)
 
     async def feed_line(self, line: bytes) -> None:
         decoded = await self.supervisor.ingest_line(line)
@@ -453,7 +503,7 @@ class Broker:
 
         Triage runs off the loop, and the dial or the policy table can tighten
         while it does. Resolving the Warden's already-narrowed action again
-        against the current dial and first matching rule keeps the stricter of
+        against the current dial and governing rule keeps the stricter of
         the two, because `resolve` can only narrow. In the safe state nothing can
         reach the device, so neither an auto-approve nor an escalation may
         proceed; both are refused as `link_lost`.
@@ -520,13 +570,7 @@ class Broker:
                 reasoning,
                 audit=True,
             )
-            await self.supervisor.send(
-                LcdCommand(
-                    id=self._ids.next(),
-                    l1=row.tool_name,
-                    l2="",
-                )
-            )
+            await self._show_auto_approved(row)
             return _approval_out(row)
 
         self.supervisor.track_pending(row.id)
@@ -538,6 +582,50 @@ class Broker:
             await self.fail_safe("arming raised")
         await row.event.wait()
         return _approval_out(row)
+
+    async def _show_auto_approved(self, row: StoredRequest) -> None:
+        """LCD only, and only while no request waits on a human (I-9).
+
+        Written over an armed request, the auto-approved tool's name replaced
+        the short code or action the human was being asked about while the
+        flag stayed up, so a press bound to one request while the LCD named
+        another. Requests queued or still in triage count too: two such
+        writes just before an arm spent spec/02 Rule 3's 2/s LCD budget and
+        the arm's own LCD was dropped. Arming waits out one LCD window after
+        each write for the same reason, held before awaiting the write so an
+        incoming request cannot arm during the ack wait.
+
+        A frame Rule 3 would queue is not sent at all, and neither is one in
+        the safe state. Queued, it was written on some later send or tick,
+        possibly once a request had armed: behind it the arm's own LCD could
+        be the third in a second and be dropped, and a send that first wrote
+        the queue could outlast the hold. Sent only when the Supervisor can
+        write it at once, it reaches the port before anything else runs, so
+        the hold times the write it covers.
+        """
+        if (
+            not self.supervisor.can_write_now()
+            or self._armed_id is not None
+            or self.store.pending()
+        ):
+            return
+        self._hold_arm_until = max(self._hold_arm_until, self._clock() + LCD_WINDOW_S)
+        try:
+            await self.supervisor.send(
+                LcdCommand(
+                    id=self._ids.next(),
+                    l1=row.tool_name,
+                    l2="",
+                )
+            )
+        except TimeoutError, SupervisorRejection, OSError:
+            _log.warning(
+                "auto-approve LCD display skipped for %s",
+                row.id,
+                exc_info=True,
+            )
+            return
+        self._hold_arm_until = max(self._hold_arm_until, self._clock() + LCD_WINDOW_S)
 
     async def _run_triage(self, row: StoredRequest) -> TriageResult:
         """Off the loop, so the watchdog and lease renewal keep running.
@@ -593,7 +681,10 @@ class Broker:
                 return
             if self._clock() < self._hold_arm_until:
                 return
-            while self._queue:
+            while True:
+                self._resolve_blocked_queue()
+                if not self._queue:
+                    return
                 request_id = self._queue[0]
                 row = self.store.get(request_id)
                 if row is None or row.verdict is not None:
@@ -678,27 +769,31 @@ class Broker:
             with suppress(SupervisorRejection):
                 await self.supervisor.send(DisarmCommand(id=self._ids.next()))
 
-    def _on_human_deny(self, ev: ButtonEvent) -> None:
-        """Never-block is policy; Supervisor already minted the human verdict."""
-        if ev.which != "never" or ev.req is None:
-            return
-        row = self.store.get(ev.req)
-        if (
-            row is None
-            or row.verdict != Verdict.DENIED
-            or row.decided_by != DecidedBy.HUMAN
-        ):
-            return
-        self._block_tool(row.tool_name)
-
     def _apply_supervisor_resolve(
         self, request_id: str, verdict: str, decided_by: str
     ) -> None:
+        """NEVER blocks before the verdict is applied, and is stored after.
+
+        Nothing awaits between the block and the release, so no request can
+        see the tool unblocked. The store is the slowest step and may fail, so
+        the human's verdict, and the refusal of every queued request the
+        block now covers, never wait on it.
+        """
         row = self.store.get(request_id)
         if row is None or row.verdict is not None:
+            self._never_requests.discard(request_id)
             return
+        never = (
+            verdict == Verdict.DENIED
+            and decided_by == DecidedBy.HUMAN
+            and request_id in self._never_requests
+        )
+        blocked = self._block_tool(row.tool_name) if never else None
         reason = "approved" if verdict == Verdict.APPROVED else str(verdict)
         self._finalize(row, verdict, decided_by, reason, audit=False)
+        if blocked is not None:
+            self._resolve_blocked_queue()
+            self._persist_block(blocked)
 
     def _apply_link_lost(self, request_id: str, verdict: str) -> None:
         row = self.store.get(request_id)
@@ -754,6 +849,7 @@ class Broker:
         row.decided_by = str(decided_by)
         row.reason = reason
         row.latency_ms = max(0, int((now - row.created_at) * 1000))
+        self._never_requests.discard(row.id)
         if self._armed_id == row.id:
             self._armed_id = None
         if row.id in self._queue:
@@ -780,25 +876,12 @@ class Broker:
                 return candidate
         raise RuntimeError("unable to allocate request id")
 
-    def _match_policy(self, tool_name: str) -> _PolicyRow | None:
-        for row in self._policies:
-            if matches_tool(row.tool_pattern, tool_name):
-                return row
-        return None
-
     def _current_rule(self, tool_name: str) -> PolicyRule | None:
-        """First match, the same precedence the Warden's snapshot resolved with."""
-        return next(
-            (
-                rule
-                for rule in self._policy_rules()
-                if matches_tool(rule.tool_pattern, tool_name)
-            ),
-            None,
-        )
+        """The same precedence the Warden's snapshot resolved with."""
+        return governing_rule(tool_name, self._policy_rules())
 
     def _policy_payload(self, tool_name: str) -> dict[str, object] | None:
-        matched = self._match_policy(tool_name)
+        matched = self._current_rule(tool_name)
         if matched is None:
             return None
         return {
@@ -810,16 +893,7 @@ class Broker:
         }
 
     def _policy_rules(self) -> list[PolicyRule]:
-        return [
-            PolicyRule(
-                tool_pattern=row.tool_pattern,
-                min_dial=row.min_dial,
-                action=row.action,
-                relay_gated=row.relay_gated,
-                dwell_s=row.dwell_s,
-            )
-            for row in self._policies
-        ]
+        return [_as_rule(row) for row in self._policies]
 
     def _history(self) -> list[DecisionHistoryEntry]:
         entries: list[DecisionHistoryEntry] = []
@@ -835,33 +909,129 @@ class Broker:
             )
         return entries
 
-    def _block_tool(self, tool_name: str) -> None:
-        """Block in place: first match wins, so NEVER must not move a row.
+    def _policy_blocks(self, tool_name: str) -> bool:
+        rule = self._current_rule(tool_name)
+        return rule is not None and rule.action is PolicyAction.BLOCK
+
+    def _resolve_blocked_queue(self) -> None:
+        """Refuse every queued request whose tool a policy now blocks (T4).
+
+        A request queued before NEVER, or before an edit to `block`, kept its
+        place and armed after the dead time, so an APPROVE press on it
+        approved the tool the human had refused. It runs inside a NEVER press
+        and before every arm, never in an HTTP handler: spec/03 lets no HTTP
+        surface resolve a request, so an edit is only seen at the next arm. A
+        refusal whose audit fails still releases its caller (F8) and is
+        logged rather than raised, so it cannot abort the press or the arm.
+        """
+        for request_id in list(self._queue):
+            row = self.store.get(request_id)
+            if row is None or row.verdict is not None:
+                continue
+            if not self._policy_blocks(row.tool_name):
+                continue
+            try:
+                self._audit(
+                    AuditEvent.POLICY_OVERRIDE,
+                    row.id,
+                    {
+                        "from": PolicyAction.ESCALATE.value,
+                        "to": PolicyAction.BLOCK.value,
+                    },
+                )
+                self._finalize(
+                    row,
+                    Verdict.DENIED,
+                    DecidedBy.POLICY,
+                    "blocked by policy",
+                    audit=True,
+                )
+            except Exception:
+                if row.verdict is None:
+                    self._release(
+                        row, Verdict.DENIED, DecidedBy.POLICY, "blocked by policy"
+                    )
+                _log.exception("refusal of blocked request %s not audited", row.id)
+
+    def _block_tool(self, tool_name: str) -> PolicyRule:
+        """Block in place: the first match governs other tools, so move no row.
 
         Deleting the exact row and appending the block let whatever broader row
         sat behind it win instead, so a press on an escalating tool could hand
         it to an auto_approve glob. Rewriting the exact row where it stands
         keeps every other row's position, and so every other tool's winner. A
-        broader row ahead of it still wins, exactly as it did before the press.
+        matching block governs wherever it sits (`governing_rule`), so a
+        broader row ahead of it no longer shadows the press.
+
+        The block takes effect here, in memory only. `_persist_block` stores
+        it once the verdict is applied, so a store that fails cannot delay it.
+        DESIGN §12 Q1 makes NEVER persist (T4).
         """
-        blocked = False
+        pattern = literal_pattern(tool_name)
+        blocked: _PolicyRow | None = None
         for index, row in enumerate(self._policies):
-            if row.tool_pattern == tool_name:
-                self._policies[index] = replace(
-                    row, action=PolicyAction.BLOCK, updated_by="system"
-                )
-                blocked = True
-        if blocked:
-            return
-        self._policies.append(
-            _PolicyRow(
-                tool_pattern=tool_name,
+            if row.tool_pattern == pattern:
+                blocked = replace(row, action=PolicyAction.BLOCK, updated_by="system")
+                self._policies[index] = blocked
+        if blocked is None:
+            blocked = _PolicyRow(
+                tool_pattern=pattern,
                 min_dial=0,
                 action=PolicyAction.BLOCK,
                 relay_gated=False,
                 updated_by="system",
             )
-        )
+            self._policies.append(blocked)
+        return _as_rule(blocked)
+
+    def _persist_block(self, rule: PolicyRule) -> None:
+        """Store only this press's block here; `pump` retries the others.
+
+        The press waits on this write before its disarm is sent, so it must
+        not also wait on every older block the store has refused.
+        """
+        if self._on_policy_write is None:
+            return
+        self._unwritten_blocks[rule.tool_pattern] = rule
+        self._write_blocks([rule.tool_pattern])
+
+    def _write_blocks(self, patterns: Sequence[str]) -> None:
+        """Retry every NEVER the store has not yet taken, until it does.
+
+        Logged once and dropped, a refused write left the block in memory
+        only, and the next restart quietly revived the tool. Stopping at the
+        first refusal let one block the store can never take keep every
+        later one from being stored at all. The block already holds in the
+        running broker, so a retry only has to make it survive. spec/03 fixes
+        the `/health` body, so the log is where an unstored block shows.
+        """
+        write = self._on_policy_write
+        if write is None:
+            return
+        failed = False
+        for pattern in patterns:
+            rule = self._unwritten_blocks.get(pattern)
+            if rule is None:
+                continue
+            try:
+                write(rule, "system")
+            except Exception:
+                failed = True
+                _log.exception(
+                    "NEVER block for %r is not stored: it holds in this broker "
+                    "but a restart would lose it; retrying every %.0f s",
+                    pattern,
+                    POLICY_WRITE_RETRY_S,
+                )
+                continue
+            del self._unwritten_blocks[pattern]
+        if failed:
+            self._block_write_retry_at = self._clock() + POLICY_WRITE_RETRY_S
+            _log.error(
+                "%d NEVER block(s) not stored and lost on restart: %s",
+                len(self._unwritten_blocks),
+                ", ".join(repr(pattern) for pattern in self._unwritten_blocks),
+            )
 
     def pending_payload(self) -> dict[str, object]:
         armed_row = self.store.get(self._armed_id) if self._armed_id else None
@@ -986,6 +1156,16 @@ class Broker:
         if cookie is not None and secrets.compare_digest(header, cookie):
             return
         raise HTTPException(status_code=403, detail="csrf required")
+
+
+def _as_rule(row: _PolicyRow) -> PolicyRule:
+    return PolicyRule(
+        tool_pattern=row.tool_pattern,
+        min_dial=row.min_dial,
+        action=row.action,
+        relay_gated=row.relay_gated,
+        dwell_s=row.dwell_s,
+    )
 
 
 def _allowed_routes(scope: str) -> set[tuple[str, str]]:
@@ -1221,6 +1401,7 @@ def create_app(
     tokens: Mapping[str, str] | None = None,
     host_loop: bool = False,
     triage_executor: Executor | None = None,
+    on_policy_write: Callable[[PolicyRule, str], None] | None = None,
 ) -> FastAPI:
     """Build a FastAPI app with injected doubles; tokens are minted if omitted."""
 
@@ -1237,6 +1418,7 @@ def create_app(
         csrf_secret=csrf_secret,
         tokens=tokens,
         triage_executor=triage_executor,
+        on_policy_write=on_policy_write,
     )
 
     app = FastAPI(

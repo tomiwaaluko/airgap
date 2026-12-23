@@ -15,6 +15,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TextIO
 
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from airgap.audit import append
@@ -250,9 +251,15 @@ def history_for_tool(session: Session, tool_name: str) -> list[DecisionHistoryEn
 
 
 def seed_policies(session: Session, *, now: datetime) -> None:
+    """Insert each demo row the table lacks, and touch no row it holds.
+
+    Merged over the table, a re-run put a NEVER block back to `escalate`,
+    and DESIGN §12 Q1 makes NEVER persist.
+    """
     for row in DEMO_POLICIES:
-        session.merge(
-            Policy(
+        session.execute(
+            insert(Policy)
+            .values(
                 tool_pattern=row.tool_pattern,
                 min_dial=row.min_dial,
                 action=row.action.value,
@@ -261,6 +268,7 @@ def seed_policies(session: Session, *, now: datetime) -> None:
                 updated_at=now,
                 updated_by=UPDATED_BY,
             )
+            .on_conflict_do_nothing(index_elements=[Policy.tool_pattern])
         )
 
 
@@ -356,6 +364,24 @@ def seed(session: Session, *, now: datetime | None = None) -> bool:
     return True
 
 
+def policy_state_lines(policies: Sequence[Policy]) -> list[str]:
+    """What the table holds, read back after seeding.
+
+    Seeding inserts only the rows the table lacks, so it cannot vouch for the
+    rest: a NEVER, or a row added by hand, may have changed any of them.
+    """
+    auto = [
+        row.tool_pattern for row in policies if row.action == PolicyAction.AUTO_APPROVE
+    ]
+    gated = [
+        f"{row.tool_pattern} ({row.action})" for row in policies if row.relay_gated
+    ]
+    return [
+        f"       auto_approve rows: {', '.join(auto) or 'none'}\n",
+        f"       relay_gated rows: {', '.join(gated) or 'none'}\n",
+    ]
+
+
 def run_seed(*, stdout: TextIO | None = None) -> int:
     out = sys.stdout if stdout is None else stdout
     if not os.environ.get("DATABASE_URL"):
@@ -371,13 +397,15 @@ def run_seed(*, stdout: TextIO | None = None) -> int:
         with factory() as session:
             inserted = seed(session)
             history = history_for_tool(session, HISTORY_TOOL_NAME)
+            policies = list(
+                session.scalars(select(Policy).order_by(Policy.tool_pattern))
+            )
     except Exception as exc:
         out.write(f"RED    Postgres unreachable: {exc}\n")
         return 1
     verb = "seeded" if inserted else "already present"
-    out.write(
-        f"GREEN  policies {verb} (no auto_approve rows; relay_gated is escalate)\n"
-    )
+    out.write(f"GREEN  policies {verb}; the table holds {len(policies)} rows\n")
+    out.writelines(policy_state_lines(policies))
     out.write(
         f"GREEN  search_decision_history({HISTORY_TOOL_NAME!r}) "
         f"-> {len(history)} prior decisions\n"

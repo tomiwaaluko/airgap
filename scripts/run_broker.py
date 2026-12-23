@@ -6,16 +6,18 @@ import asyncio
 import os
 import sys
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, datetime
 from typing import TextIO, cast
 
-from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy import select, text
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.orm import Session, sessionmaker
 
 from airgap.audit import append
 from airgap.broker import RequestStore, StoredRequest, create_app, run
 from airgap.models import Policy, Request, database_url, session_factory
-from airgap.policy import PolicyRule, matches_tool
+from airgap.policy import PolicyRule, governing_rule
 from airgap.protocol import BootEvent, decode
 from airgap.supervisor import Supervisor
 from airgap.transport import SerialTransport
@@ -30,6 +32,8 @@ WARDEN_UNAVAILABLE = (
     "ANTHROPIC_API_KEY is missing; Warden unavailable, human path still works"
 )
 BOOT_WAIT_S = 3.0
+POLICY_WRITE_LOCK_TIMEOUT_MS = 100
+POLICY_WRITE_STATEMENT_TIMEOUT_MS = 250
 _TOKEN_NAMES = ("AIRGAP_AGENT_TOKEN", "AIRGAP_UI_TOKEN", "AIRGAP_UI_RO_TOKEN")
 _ORIGIN = "http://127.0.0.1:3000"
 
@@ -81,10 +85,8 @@ def policy_rules_from_rows(rows: Sequence[object]) -> list[PolicyRule]:
 
 
 def _relay_gated_for(tool_name: str, policies: Sequence[PolicyRule]) -> bool:
-    for rule in policies:
-        if matches_tool(rule.tool_pattern, tool_name):
-            return rule.relay_gated
-    return False
+    rule = governing_rule(tool_name, policies)
+    return rule is not None and rule.relay_gated
 
 
 def request_store_from_rows(
@@ -128,6 +130,63 @@ def load_demo_state(session: Session) -> tuple[list[PolicyRule], RequestStore]:
         policies=rules,
     )
     return rules, store
+
+
+def policy_writer(
+    factory: sessionmaker[Session],
+    *,
+    lock_timeout_ms: int = POLICY_WRITE_LOCK_TIMEOUT_MS,
+    statement_timeout_ms: int = POLICY_WRITE_STATEMENT_TIMEOUT_MS,
+) -> Callable[[PolicyRule, str], None]:
+    """Write a policy row's action through to Postgres, one statement per row.
+
+    The broker holds the policy table in memory and loads it only at startup,
+    so a NEVER block written nowhere else was gone after a restart, against
+    DESIGN §12 Q1. A row the table already holds keeps its `min_dial`,
+    `relay_gated` and `dwell_s`: the broker's copy was read at its startup
+    and may be stale or missing, and storing it whole put defaults over a
+    `relay_gated` row edited since. A missing row is inserted whole. One
+    `INSERT ... ON CONFLICT` decides which, so a row written between a read
+    and a write cannot make the statement fail.
+
+    The broker calls this on its event loop, inside the NEVER press and
+    before the disarm is sent. Without a timeout, a row lock held by any other
+    session froze the loop there: no disarm, no ticks, no lease renewal. Both
+    timeouts are local to the write's own transaction; a write they cancel
+    raises, and the broker retries it.
+    """
+    timeouts = text(
+        "SELECT set_config('lock_timeout', :lock_timeout, true), "
+        "set_config('statement_timeout', :statement_timeout, true)"
+    ).bindparams(
+        lock_timeout=f"{lock_timeout_ms}ms",
+        statement_timeout=f"{statement_timeout_ms}ms",
+    )
+
+    def write(rule: PolicyRule, updated_by: str) -> None:
+        stmt = insert(Policy).values(
+            tool_pattern=rule.tool_pattern,
+            min_dial=rule.min_dial,
+            action=_action(rule.action).value,
+            relay_gated=rule.relay_gated,
+            dwell_s=rule.dwell_s,
+            updated_at=datetime.now(UTC),
+            updated_by=updated_by,
+        )
+        with factory() as session, session.begin():
+            session.execute(timeouts)
+            session.execute(
+                stmt.on_conflict_do_update(
+                    index_elements=[Policy.tool_pattern],
+                    set_={
+                        "action": stmt.excluded.action,
+                        "updated_at": stmt.excluded.updated_at,
+                        "updated_by": stmt.excluded.updated_by,
+                    },
+                )
+            )
+
+    return write
 
 
 def require_serial_port(*, env: Mapping[str, str] | None = None) -> str:
@@ -249,6 +308,7 @@ def run_broker(*, stdout: TextIO | None = None) -> int:
         tokens=tokens,
         origin_allowlist=(_ORIGIN,),
         host_loop=True,
+        on_policy_write=policy_writer(factory),
     )
     run(app, port=8741)
     return 0

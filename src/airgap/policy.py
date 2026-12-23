@@ -1,5 +1,6 @@
 """Pure deterministic policy boundary."""
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 
@@ -27,6 +28,37 @@ type PolicyInput = PolicyRule | None
 def matches_tool(tool_pattern: str, tool_name: str) -> bool:
     """Keep identifier matching case-sensitive on every host platform."""
     return fnmatchcase(tool_name, tool_pattern)
+
+
+def literal_pattern(tool_name: str) -> str:
+    """The pattern a NEVER row stores: it matches `tool_name` and no other name.
+
+    Written as the bare name, `x[y]` was a glob for `xy`, so the pressed tool
+    kept escalating. Kept as written whenever it matched itself, a tool named
+    `*` stored a row that blocked every tool, durably, and `x?` blocked `xa`.
+    Each `*`, `?` and `[` is written as a one-character set; nothing else is
+    special to `fnmatchcase`.
+    """
+    return "".join(f"[{char}]" if char in "*?[" else char for char in tool_name)
+
+
+def governing_rule(tool_name: str, rules: Sequence[PolicyRule]) -> PolicyRule | None:
+    """A matching block row governs wherever it sits; otherwise the first match.
+
+    First match alone let an earlier, broader row shadow a block written for
+    the exact tool, so a NEVER press could leave its tool escalating, and the
+    policies table returns its rows in no fixed order. A block can only
+    narrow, so letting any matching one govern never widens a verdict.
+    """
+    first: PolicyRule | None = None
+    for rule in rules:
+        if not matches_tool(rule.tool_pattern, tool_name):
+            continue
+        if PolicyAction(rule.action) is PolicyAction.BLOCK:
+            return rule
+        if first is None:
+            first = rule
+    return first
 
 
 def resolve(

@@ -434,6 +434,24 @@ def test_executes_check_policy_against_the_real_rule() -> None:
     assert recorded[0]["name"] == "check_policy"
 
 
+def test_check_policy_and_resolution_see_a_block_behind_a_broader_row() -> None:
+    """E-3: the Warden's snapshot must not let a broader row shadow a block."""
+    client = ScriptedClient(
+        [
+            _tool_use("check_policy", {"tool_name": "db.drop_table"}),
+            _text_message(_proposal_json("auto_approve")),
+        ]
+    )
+    policies = (_auto_rule("db.*"), _block_rule("db.drop_table"))
+
+    result, _ = _triage(client, _request(tool_name="db.drop_table"), policies=policies)
+
+    payload = json.loads(_tool_results(client.calls[1])[0]["content"])
+    assert payload["tool_pattern"] == "db.drop_table"
+    assert payload["action"] == "block"
+    assert result.resolved is PolicyAction.BLOCK
+
+
 def test_resolve_uses_the_request_tool_not_the_one_the_model_looked_up() -> None:
     client = ScriptedClient(
         [

@@ -29,6 +29,10 @@ _INVALID_ARGUMENTS = (
     "DENIED: invalid request: arguments must be finite JSON without control "
     "characters"
 )
+_REFUSALS = {
+    413: "DENIED: invalid request: too large to record",
+    429: "DENIED: rate limited",
+}
 
 
 def new_broker_client(**kwargs: Any) -> httpx.AsyncClient:
@@ -124,7 +128,11 @@ async def _call_broker(
 
     NaN or unencodable text cannot be serialised at all, and the broker answers
     422 for anything else it could not safely record. Either way this caller
-    gets a denial and no other request is touched.
+    gets a denial and no other request is touched. Every other refusal, an
+    oversized body or the rate limit included, is a denial too rather than a
+    raised error: spec/03 returns one text block, and an actor that sees an
+    error takes it as transient and retries. So is a success status whose
+    body is not a JSON verdict, such as a 204: parsing it raised.
     """
     try:
         content = json.dumps(
@@ -152,8 +160,15 @@ async def _call_broker(
         )
         if response.status_code == 422:
             return _INVALID_ARGUMENTS
-        response.raise_for_status()
-        payload = response.json()
+        if not response.is_success:
+            return _REFUSALS.get(
+                response.status_code,
+                f"DENIED: broker refused the request (HTTP {response.status_code})",
+            )
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = None
     finally:
         if owns_client:
             await client.aclose()

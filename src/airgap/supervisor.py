@@ -193,6 +193,21 @@ class Supervisor:
     def healthy(self) -> bool:
         return self._healthy
 
+    def can_write_now(self) -> bool:
+        """True when a frame sent now is never queued under Rule 3.
+
+        It goes to the port, or is dropped by its own limit, before `send`
+        first awaits. A queued frame is written on some later send or tick,
+        after whatever ran in between, so a caller whose frame is right only
+        at the moment it decides, such as an auto-approve LCD (I-9), sends
+        only when this holds.
+        """
+        return (
+            not self._in_safe_state
+            and not self._global_queue
+            and self._global_has_room()
+        )
+
     def arm(
         self,
         request_id: str,
