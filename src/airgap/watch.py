@@ -17,7 +17,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from airgap.policy import matches_tool
+from airgap.policy import PolicyRule, strictest_rule
 from airgap.vocab import PolicyAction
 
 DEFAULT_BROKER_URL = "http://127.0.0.1:8741"
@@ -294,21 +294,56 @@ def _policy_line(policy: dict[str, object] | None) -> str:
 def _match_policy(
     tool_name: str, payload: Mapping[str, object]
 ) -> dict[str, object] | None:
+    """The broker's combination of every matching row (spec/05 E-3).
+
+    First match read the rows in whatever order the broker listed them, so
+    the reader could name a different policy from the one the broker used.
+    """
     rows = payload.get("policies")
     if not isinstance(rows, list):
         return None
-    first: dict[str, object] | None = None
+    rules: list[PolicyRule] = []
     for raw in rows:
-        if not isinstance(raw, dict):
-            continue
-        pattern = raw.get("tool_pattern")
-        if not (isinstance(pattern, str) and matches_tool(pattern, tool_name)):
-            continue
-        if raw.get("action") == PolicyAction.BLOCK:
-            return cast(dict[str, object], raw)
-        if first is None:
-            first = cast(dict[str, object], raw)
-    return first
+        rule = _policy_rule(raw)
+        if rule is not None:
+            rules.append(rule)
+    rule = strictest_rule(tool_name, rules)
+    if rule is None:
+        return None
+    return {
+        "tool_pattern": rule.tool_pattern,
+        "min_dial": rule.min_dial,
+        "action": rule.action.value,
+        "relay_gated": rule.relay_gated,
+        "dwell_s": rule.dwell_s,
+    }
+
+
+def _policy_rule(raw: object) -> PolicyRule | None:
+    if not isinstance(raw, dict):
+        return None
+    pattern = raw.get("tool_pattern")
+    min_dial = raw.get("min_dial")
+    dwell_s = raw.get("dwell_s", 60)
+    relay_gated = raw.get("relay_gated")
+    if not (
+        isinstance(pattern, str)
+        and type(min_dial) is int
+        and type(dwell_s) is int
+        and type(relay_gated) is bool
+    ):
+        return None
+    try:
+        action = PolicyAction(str(raw.get("action")))
+    except ValueError:
+        return None
+    return PolicyRule(
+        tool_pattern=pattern,
+        min_dial=min_dial,
+        action=action,
+        relay_gated=relay_gated,
+        dwell_s=dwell_s,
+    )
 
 
 def _reasoning_from_audit(payload: Mapping[str, object], request_id: str) -> str:

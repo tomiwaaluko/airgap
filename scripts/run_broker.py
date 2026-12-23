@@ -10,14 +10,14 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import TextIO, cast
 
-from sqlalchemy import select, text
+from sqlalchemy import TextClause, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session, sessionmaker
 
 from airgap.audit import append
 from airgap.broker import RequestStore, StoredRequest, create_app, run
 from airgap.models import Policy, Request, database_url, session_factory
-from airgap.policy import PolicyRule, governing_rule
+from airgap.policy import PolicyRule, strictest_rule
 from airgap.protocol import BootEvent, decode
 from airgap.supervisor import Supervisor
 from airgap.transport import SerialTransport
@@ -85,7 +85,7 @@ def policy_rules_from_rows(rows: Sequence[object]) -> list[PolicyRule]:
 
 
 def _relay_gated_for(tool_name: str, policies: Sequence[PolicyRule]) -> bool:
-    rule = governing_rule(tool_name, policies)
+    rule = strictest_rule(tool_name, policies)
     return rule is not None and rule.relay_gated
 
 
@@ -132,36 +132,26 @@ def load_demo_state(session: Session) -> tuple[list[PolicyRule], RequestStore]:
     return rules, store
 
 
-def policy_writer(
-    factory: sessionmaker[Session],
-    *,
-    lock_timeout_ms: int = POLICY_WRITE_LOCK_TIMEOUT_MS,
-    statement_timeout_ms: int = POLICY_WRITE_STATEMENT_TIMEOUT_MS,
-) -> Callable[[PolicyRule, str], None]:
-    """Write a policy row's action through to Postgres, one statement per row.
-
-    The broker holds the policy table in memory and loads it only at startup,
-    so a NEVER block written nowhere else was gone after a restart, against
-    DESIGN §12 Q1. A row the table already holds keeps its `min_dial`,
-    `relay_gated` and `dwell_s`: the broker's copy was read at its startup
-    and may be stale or missing, and storing it whole put defaults over a
-    `relay_gated` row edited since. A missing row is inserted whole. One
-    `INSERT ... ON CONFLICT` decides which, so a row written between a read
-    and a write cannot make the statement fail.
-
-    The broker calls this on its event loop, inside the NEVER press and
-    before the disarm is sent. Without a timeout, a row lock held by any other
-    session froze the loop there: no disarm, no ticks, no lease renewal. Both
-    timeouts are local to the write's own transaction; a write they cancel
-    raises, and the broker retries it.
-    """
-    timeouts = text(
+def _write_timeouts(lock_timeout_ms: int, statement_timeout_ms: int) -> TextClause:
+    return text(
         "SELECT set_config('lock_timeout', :lock_timeout, true), "
         "set_config('statement_timeout', :statement_timeout, true)"
     ).bindparams(
         lock_timeout=f"{lock_timeout_ms}ms",
         statement_timeout=f"{statement_timeout_ms}ms",
     )
+
+
+def _policy_upsert(
+    factory: sessionmaker[Session],
+    timeouts: TextClause,
+    columns: Sequence[str],
+) -> Callable[[PolicyRule, str], None]:
+    """One `INSERT ... ON CONFLICT` per row; a stored row takes only `columns`.
+
+    One statement decides insert or update, so a row written between a read
+    and a write cannot make it fail.
+    """
 
     def write(rule: PolicyRule, updated_by: str) -> None:
         stmt = insert(Policy).values(
@@ -178,15 +168,60 @@ def policy_writer(
             session.execute(
                 stmt.on_conflict_do_update(
                     index_elements=[Policy.tool_pattern],
-                    set_={
-                        "action": stmt.excluded.action,
-                        "updated_at": stmt.excluded.updated_at,
-                        "updated_by": stmt.excluded.updated_by,
-                    },
+                    set_={column: stmt.excluded[column] for column in columns},
                 )
             )
 
     return write
+
+
+def policy_writer(
+    factory: sessionmaker[Session],
+    *,
+    lock_timeout_ms: int = POLICY_WRITE_LOCK_TIMEOUT_MS,
+    statement_timeout_ms: int = POLICY_WRITE_STATEMENT_TIMEOUT_MS,
+) -> Callable[[PolicyRule, str], None]:
+    """Write a policy row's action through to Postgres, one statement per row.
+
+    The broker holds the policy table in memory and loads it only at startup,
+    so a NEVER block written nowhere else was gone after a restart, against
+    DESIGN §12 Q1. A row the table already holds keeps its `min_dial`,
+    `relay_gated` and `dwell_s`: the broker's copy was read at its startup
+    and may be stale or missing, and storing it whole put defaults over a
+    `relay_gated` row edited since. A missing row is inserted whole.
+
+    The broker calls this on its event loop, inside the NEVER press and
+    before the disarm is sent. Without a timeout, a row lock held by any other
+    session froze the loop there: no disarm, no ticks, no lease renewal. Both
+    timeouts are local to the write's own transaction; a write they cancel
+    raises, and the broker retries it.
+    """
+    return _policy_upsert(
+        factory,
+        _write_timeouts(lock_timeout_ms, statement_timeout_ms),
+        ("action", "updated_at", "updated_by"),
+    )
+
+
+def policy_editor(
+    factory: sessionmaker[Session],
+    *,
+    lock_timeout_ms: int = POLICY_WRITE_LOCK_TIMEOUT_MS,
+    statement_timeout_ms: int = POLICY_WRITE_STATEMENT_TIMEOUT_MS,
+) -> Callable[[PolicyRule, str], None]:
+    """Store a dashboard edit whole, so it survives a restart (spec/03 E-2).
+
+    Unstored, a dashboard block was gone after the next restart. Unlike
+    `policy_writer`, every column is the edit's: the `PUT` body is the whole
+    row. The broker calls this on its event loop inside the `PUT` handler,
+    after the `policy_changed` row, so it carries the same timeouts; a write
+    that fails or is cancelled refuses the edit with `503`.
+    """
+    return _policy_upsert(
+        factory,
+        _write_timeouts(lock_timeout_ms, statement_timeout_ms),
+        ("min_dial", "action", "relay_gated", "dwell_s", "updated_at", "updated_by"),
+    )
 
 
 def require_serial_port(*, env: Mapping[str, str] | None = None) -> str:
@@ -309,6 +344,7 @@ def run_broker(*, stdout: TextIO | None = None) -> int:
         origin_allowlist=(_ORIGIN,),
         host_loop=True,
         on_policy_write=policy_writer(factory),
+        on_policy_edit=policy_editor(factory),
     )
     run(app, port=8741)
     return 0

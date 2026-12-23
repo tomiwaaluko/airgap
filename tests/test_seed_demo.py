@@ -34,7 +34,7 @@ from airgap.broker import (
 )
 from airgap.models import AuditLog, Policy, Request, database_url, session_factory
 from airgap.models import engine as application_engine
-from airgap.policy import PolicyRule, governing_rule, literal_pattern, resolve
+from airgap.policy import PolicyRule, literal_pattern, resolve, strictest_rule
 from airgap.protocol import ButtonEvent, TickEvent
 from airgap.supervisor import Supervisor
 from airgap.transport import MockTransport
@@ -452,13 +452,13 @@ def test_a_written_never_block_survives_a_restart_behind_a_broader_row(
     ]
     for order in (rules, rules[::-1]):
         for tool_name in ("db.drop_table", "db.drop_users"):
-            rule = governing_rule(tool_name, order)
+            rule = strictest_rule(tool_name, order)
             for dial in range(11):
                 assert resolve(PolicyAction.AUTO_APPROVE, rule, dial) is (
                     PolicyAction.BLOCK
                 ), (tool_name, dial)
         assert (
-            resolve(PolicyAction.AUTO_APPROVE, governing_rule("db.read", order), 0)
+            resolve(PolicyAction.AUTO_APPROVE, strictest_rule("db.read", order), 0)
             is PolicyAction.AUTO_APPROVE
         )
 
@@ -589,7 +589,9 @@ def _stored_policy(pattern: str, **fields: object) -> None:
         )
 
 
-def _db_broker(policies: Sequence[PolicyRule]) -> tuple[Broker, object]:
+def _db_broker(
+    policies: Sequence[PolicyRule], *, store_edits: bool = False
+) -> tuple[Broker, object]:
     clock = Clock()
     app = create_app(
         supervisor=Supervisor(AutoAckTransport(), clock=clock),
@@ -600,6 +602,9 @@ def _db_broker(policies: Sequence[PolicyRule]) -> tuple[Broker, object]:
         origin_allowlist=(_UI_ORIGIN,),
         csrf_secret="csrf-test",
         on_policy_write=run_broker.policy_writer(session_factory()),
+        on_policy_edit=(
+            run_broker.policy_editor(session_factory()) if store_edits else None
+        ),
     )
     return app.state.broker, app
 
@@ -729,7 +734,7 @@ def test_an_out_of_range_edit_cannot_stop_never_surviving_a_restart(
 
     with session_factory()() as session:
         reloaded, _ = run_broker.load_demo_state(session)
-    rule = governing_rule("db.drop_table", reloaded)
+    rule = strictest_rule("db.drop_table", reloaded)
     for dial in range(11):
         assert resolve(PolicyAction.AUTO_APPROVE, rule, dial) is PolicyAction.BLOCK
 
@@ -896,7 +901,7 @@ def test_the_longest_accepted_tool_name_has_a_storable_never_row(
     assert _stored_action(literal_pattern(longest)) == PolicyAction.BLOCK.value
     with session_factory()() as session:
         reloaded, _ = run_broker.load_demo_state(session)
-    rule = governing_rule(longest, reloaded)
+    rule = strictest_rule(longest, reloaded)
     for dial in range(11):
         assert resolve(PolicyAction.AUTO_APPROVE, rule, dial) is PolicyAction.BLOCK
 
@@ -941,3 +946,171 @@ def test_the_seed_reports_the_policies_table_it_leaves(
     assert "the table holds 5 rows" in second
     assert "auto_approve rows: db.*, lamp.on" in second
     assert "relay_gated rows: lamp.on (auto_approve), pump.start (block)" in second
+
+
+def test_live_broker_wires_the_policy_edit_store(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """spec/03 E-2: a dashboard edit is stored whole, under the same timeouts."""
+    executed: list[object] = []
+    captured: dict[str, object] = {}
+
+    def fake_create_app(**kwargs: object) -> object:
+        captured.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(run_broker, "require_serial_port", lambda: "COM-TEST")
+    monkeypatch.setattr(
+        run_broker,
+        "tokens_from_env",
+        lambda: {"agent": "a", "ui": "u", "ui_ro": "r"},
+    )
+    monkeypatch.setattr(run_broker, "database_url", lambda: "")
+    monkeypatch.setattr(
+        run_broker, "SerialTransport", lambda port: _QueuedBootTransport([_BOOT])
+    )
+    monkeypatch.setattr(
+        run_broker, "session_factory", lambda: lambda: _RecordingSession(executed)
+    )
+    monkeypatch.setattr(
+        run_broker, "load_demo_state", lambda session: ([], RequestStore())
+    )
+    monkeypatch.setattr(run_broker, "warden_from_env", lambda *a, **k: object())
+    monkeypatch.setattr(run_broker, "Supervisor", lambda transport: object())
+    monkeypatch.setattr(run_broker, "create_app", fake_create_app)
+    monkeypatch.setattr(run_broker, "run", lambda app, port: None)
+
+    assert run_broker.run_broker(stdout=io.StringIO()) == 0
+
+    edit = captured["on_policy_edit"]
+    assert callable(edit)
+    assert edit is not captured["on_policy_write"]
+    edit(
+        PolicyRule(
+            tool_pattern="pump.*",
+            min_dial=3,
+            action=PolicyAction.ESCALATE,
+            relay_gated=True,
+            dwell_s=45,
+        ),
+        "ui",
+    )
+    assert len(executed) == 2
+    timeouts, statement = executed
+    assert isinstance(timeouts, TextClause)
+    compiled_timeouts = timeouts.compile(dialect=postgresql.dialect())
+    assert compiled_timeouts.params == {
+        "lock_timeout": f"{run_broker.POLICY_WRITE_LOCK_TIMEOUT_MS}ms",
+        "statement_timeout": f"{run_broker.POLICY_WRITE_STATEMENT_TIMEOUT_MS}ms",
+    }
+    assert isinstance(statement, Insert)
+    compiled = statement.compile(dialect=postgresql.dialect())
+    params = compiled.params
+    assert (
+        params["tool_pattern"],
+        params["min_dial"],
+        params["action"],
+        params["relay_gated"],
+        params["dwell_s"],
+        params["updated_by"],
+    ) == ("pump.*", 3, PolicyAction.ESCALATE.value, True, 45, "ui")
+    assert str(compiled).endswith(
+        "ON CONFLICT (tool_pattern) DO UPDATE SET min_dial = excluded.min_dial, "
+        "action = excluded.action, relay_gated = excluded.relay_gated, "
+        "dwell_s = excluded.dwell_s, updated_at = excluded.updated_at, "
+        "updated_by = excluded.updated_by"
+    )
+
+
+def test_a_dashboard_edit_is_stored_whole_and_survives_a_restart(
+    empty_demo_tables: None,
+) -> None:
+    """Kept in memory only, a dashboard block was gone after a restart (E-2)."""
+    _stored_policy(
+        "pump.start",
+        min_dial=5,
+        action=PolicyAction.AUTO_APPROVE.value,
+        relay_gated=False,
+        dwell_s=60,
+    )
+    with session_factory()() as session:
+        rules, _ = run_broker.load_demo_state(session)
+    broker, app = _db_broker(rules, store_edits=True)
+    edits = {
+        "pump.start": {
+            "action": "block",
+            "min_dial": 3,
+            "relay_gated": True,
+            "dwell_s": 30,
+        },
+        "lamp.*": {
+            "action": "escalate",
+            "min_dial": 7,
+            "relay_gated": True,
+            "dwell_s": 15,
+        },
+    }
+
+    async def scenario() -> None:
+        await broker.startup()
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://127.0.0.1"
+        ) as client:
+            for pattern, body in edits.items():
+                put = await client.put(
+                    f"/policies/{pattern}",
+                    json=body,
+                    headers={
+                        "Authorization": f"Bearer {broker.tokens_by_scope['ui']}",
+                        "Origin": _UI_ORIGIN,
+                        "X-CSRF-Token": "csrf-test",
+                    },
+                )
+                assert put.status_code == 200
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        broker.close()
+
+    with session_factory()() as session:
+        stored = {
+            row.tool_pattern: (
+                row.action,
+                row.min_dial,
+                row.relay_gated,
+                row.dwell_s,
+                row.updated_by,
+            )
+            for row in session.scalars(select(Policy))
+        }
+        reloaded, _ = run_broker.load_demo_state(session)
+    assert stored == {
+        "pump.start": (PolicyAction.BLOCK.value, 3, True, 30, "ui"),
+        "lamp.*": (PolicyAction.ESCALATE.value, 7, True, 15, "ui"),
+    }
+    rule = strictest_rule("pump.start", reloaded)
+    for dial in range(11):
+        assert resolve(PolicyAction.AUTO_APPROVE, rule, dial) is PolicyAction.BLOCK
+
+
+def test_a_dashboard_edit_behind_a_held_row_lock_fails_fast_and_stores_nothing(
+    empty_demo_tables: None,
+) -> None:
+    """The edit store runs on the event loop inside the PUT, like NEVER's."""
+    _stored_policy(
+        "db.drop_table",
+        min_dial=0,
+        action=PolicyAction.ESCALATE.value,
+        relay_gated=False,
+        dwell_s=60,
+    )
+
+    waited, raised = _write_behind_a_held_row_lock(
+        run_broker.policy_editor(session_factory())
+    )
+
+    assert not waited, "the policy edit waited on a held row lock"
+    assert isinstance(raised, DBAPIError), raised
+    assert _sqlstate(raised) == "55P03", raised
+    assert _stored_action("db.drop_table") == PolicyAction.ESCALATE.value

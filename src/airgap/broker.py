@@ -28,7 +28,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from airgap.policy import PolicyRule, governing_rule, literal_pattern, resolve
+from airgap.policy import PolicyRule, literal_pattern, resolve, strictest_rule
 from airgap.protocol import (
     ArmCommand,
     BootEvent,
@@ -65,6 +65,8 @@ BIND_HOST = "127.0.0.1"
 DEFAULT_EXPIRY_S = 30 * 60
 RATE_LIMIT = 6
 RATE_WINDOW_S = 60.0
+INBOUND_CEILING = 30
+PENDING_CAP = 20
 ARM_DEAD_TIME_S = 2.0
 LCD_WINDOW_S = 1.0
 SHORT_CODE_LEN = 4
@@ -315,6 +317,7 @@ class Broker:
         tokens: Mapping[str, str] | None = None,
         triage_executor: Executor | None = None,
         on_policy_write: Callable[[PolicyRule, str], None] | None = None,
+        on_policy_edit: Callable[[PolicyRule, str], None] | None = None,
     ) -> None:
         self.supervisor = supervisor
         self._warden = warden
@@ -324,6 +327,7 @@ class Broker:
         )
         self._on_audit = on_audit
         self._on_policy_write = on_policy_write
+        self._on_policy_edit = on_policy_edit
         self._clock = clock
         self._dial = dial
         self._origin_allowlist = tuple(origin_allowlist)
@@ -349,6 +353,7 @@ class Broker:
         self._queue: deque[str] = deque()
         self._armed_id: str | None = None
         self._rates: dict[tuple[str, str], deque[float]] = defaultdict(deque)
+        self._accepted: deque[float] = deque()
         self._ids = IdAllocator()
         self._lock = asyncio.Lock()
         self._arm_lock = asyncio.Lock()
@@ -389,9 +394,14 @@ class Broker:
         self.supervisor._on_audit = on_audit
 
     def _audit(self, event: str, request_id: str | None, payload: object) -> None:
+        """`GET /audit` lists only what the chain took.
+
+        Listed before the store was written, an event the store refused, such
+        as a policy edit refused for that reason, read as though it happened.
+        """
         name = str(event)
-        self.audit_events.append((name, request_id, payload))
         self._on_audit(name, request_id, payload)
+        self.audit_events.append((name, request_id, payload))
         if (
             name == AuditEvent.BUTTON
             and request_id is not None
@@ -467,11 +477,24 @@ class Broker:
         """A row that raised mid-handler is refused, not left pending forever.
 
         The exception still propagates, so Rule 5 sees a genuine broker fault.
+
+        `actor` is a field the caller writes, so the per-actor limit alone
+        bounded nothing an `agent` token holder could not rename: each request
+        cost a Warden call, a row, and a place in the human's queue (spec/03
+        L-3). The pending cap and the overall ceiling are checked first, before
+        triage and before any rate entry exists, and the ceiling counts only
+        requests it let in, so a flood of refusals holds nothing shut.
         """
         async with self._lock:
+            if self.store.pending_count() >= PENDING_CAP:
+                raise HTTPException(status_code=429, detail="too many pending")
+            self._prune_rate(self._accepted)
+            if len(self._accepted) >= INBOUND_CEILING:
+                raise HTTPException(status_code=429, detail="rate limited")
             if self._rate_limited(body.tool_name, body.actor):
                 raise HTTPException(status_code=429, detail="rate limited")
             self._note_rate(body.tool_name, body.actor)
+            self._accepted.append(self._clock())
             request_id = self._new_request_id()
             row = StoredRequest(
                 id=request_id,
@@ -503,7 +526,7 @@ class Broker:
 
         Triage runs off the loop, and the dial or the policy table can tighten
         while it does. Resolving the Warden's already-narrowed action again
-        against the current dial and governing rule keeps the stricter of
+        against the current dial and matching rows keeps the stricter of
         the two, because `resolve` can only narrow. In the safe state nothing can
         reach the device, so neither an auto-approve nor an escalation may
         proceed; both are refused as `link_lost`.
@@ -662,6 +685,7 @@ class Broker:
             return
         first = self._armed_id != request_id
         if first:
+            self._gate_from_current_rows(row)
             self.supervisor.arm(
                 request_id,
                 relay_gated=row.relay_gated,
@@ -674,6 +698,25 @@ class Broker:
         self._audit(AuditEvent.ARMED, row.id, {"short_code": row.short_code})
         await self._send_armed_actuators(row)
         await self.supervisor.send(ArmCommand(id=self._ids.next(), req=request_id))
+
+    def _gate_from_current_rows(self, row: StoredRequest) -> None:
+        """Read relay gating again as the request arms; only ever turn it on.
+
+        Read once after triage, a stored edit that gated the tool while the
+        request sat queued left it armed without the gate: the human's
+        approve returned APPROVED with no relay cycle, the lamp dark (DESIGN
+        D12). spec/05 makes a request relay-gated if any matching row is.
+        Dropping a gate the request already carries would widen it, so an
+        edit can only add one, and shorten its dwell.
+        """
+        rule = self._current_rule(row.tool_name)
+        if rule is None or not rule.relay_gated:
+            return
+        if row.relay_gated:
+            row.dwell_s = min(row.dwell_s, rule.dwell_s)
+        else:
+            row.dwell_s = rule.dwell_s
+        row.relay_gated = True
 
     async def _try_arm_next(self) -> None:
         async with self._arm_lock:
@@ -788,7 +831,7 @@ class Broker:
             and decided_by == DecidedBy.HUMAN
             and request_id in self._never_requests
         )
-        blocked = self._block_tool(row.tool_name) if never else None
+        blocked = self._block_tool(row) if never else None
         reason = "approved" if verdict == Verdict.APPROVED else str(verdict)
         self._finalize(row, verdict, decided_by, reason, audit=False)
         if blocked is not None:
@@ -877,8 +920,8 @@ class Broker:
         raise RuntimeError("unable to allocate request id")
 
     def _current_rule(self, tool_name: str) -> PolicyRule | None:
-        """The same precedence the Warden's snapshot resolved with."""
-        return governing_rule(tool_name, self._policy_rules())
+        """The same combination the Warden's snapshot resolved with."""
+        return strictest_rule(tool_name, self._policy_rules())
 
     def _policy_payload(self, tool_name: str) -> dict[str, object] | None:
         matched = self._current_rule(tool_name)
@@ -953,35 +996,56 @@ class Broker:
                     )
                 _log.exception("refusal of blocked request %s not audited", row.id)
 
-    def _block_tool(self, tool_name: str) -> PolicyRule:
-        """Block in place: the first match governs other tools, so move no row.
+    def _block_tool(self, pressed: StoredRequest) -> PolicyRule | None:
+        """Audit the block, then apply it in place; unaudited, it changes nothing.
+
+        spec/05 E-2: `policy_changed` is written before an edit takes effect,
+        and an edit whose audit row cannot be written is refused. The human's
+        DENY still stands and releases the caller; only the block, which the
+        chain would not show, is neither applied nor stored.
 
         Deleting the exact row and appending the block let whatever broader row
-        sat behind it win instead, so a press on an escalating tool could hand
-        it to an auto_approve glob. Rewriting the exact row where it stands
-        keeps every other row's position, and so every other tool's winner. A
-        matching block governs wherever it sits (`governing_rule`), so a
-        broader row ahead of it no longer shadows the press.
-
-        The block takes effect here, in memory only. `_persist_block` stores
-        it once the verdict is applied, so a store that fails cannot delay it.
-        DESIGN §12 Q1 makes NEVER persist (T4).
+        sat behind it win instead. Every matching row now narrows (E-3), so
+        position no longer decides anything, and the row is still rewritten
+        where it stands. `_persist_block` stores it once the verdict is
+        applied, so a store that fails cannot delay it. DESIGN §12 Q1 makes
+        NEVER persist (T4).
         """
-        pattern = literal_pattern(tool_name)
-        blocked: _PolicyRow | None = None
-        for index, row in enumerate(self._policies):
-            if row.tool_pattern == pattern:
-                blocked = replace(row, action=PolicyAction.BLOCK, updated_by="system")
-                self._policies[index] = blocked
-        if blocked is None:
-            blocked = _PolicyRow(
+        pattern = literal_pattern(pressed.tool_name)
+        current = next(
+            (row for row in self._policies if row.tool_pattern == pattern), None
+        )
+        blocked = (
+            replace(current, action=PolicyAction.BLOCK, updated_by="system")
+            if current is not None
+            else _PolicyRow(
                 tool_pattern=pattern,
                 min_dial=0,
                 action=PolicyAction.BLOCK,
                 relay_gated=False,
                 updated_by="system",
             )
+        )
+        try:
+            self._audit(
+                AuditEvent.POLICY_CHANGED,
+                pressed.id,
+                _policy_change("never", "system", pattern, current, blocked),
+            )
+        except Exception:
+            _log.exception(
+                "NEVER block for %r not applied: its policy_changed row was "
+                "not recorded",
+                pattern,
+            )
+            return None
+        if current is None:
             self._policies.append(blocked)
+        for index, row in enumerate(self._policies):
+            if row.tool_pattern == pattern:
+                self._policies[index] = replace(
+                    row, action=PolicyAction.BLOCK, updated_by="system"
+                )
         return _as_rule(blocked)
 
     def _persist_block(self, rule: PolicyRule) -> None:
@@ -1085,7 +1149,18 @@ class Broker:
     def upsert_policy(
         self, pattern: str, update: PolicyUpdate, *, updated_by: str
     ) -> None:
-        """Edit in place: first match wins, so a save must not move the row."""
+        """Audit, store, then apply (spec/03 E-2); unrecorded, it is a 503.
+
+        Unaudited, a widening edit left no trace (DESIGN N-T8); unstored, a
+        dashboard block was gone after a restart, a quiet fail-open. Nothing
+        here awaits, so no request resolves against a half-made edit. A
+        stored edit cancels a NEVER block for the same pattern still waiting
+        to be stored, which would otherwise overwrite the newer edit later.
+        The row is edited where it stands.
+        """
+        current = next(
+            (row for row in self._policies if row.tool_pattern == pattern), None
+        )
         replacement = _PolicyRow(
             tool_pattern=pattern,
             min_dial=update.min_dial,
@@ -1094,6 +1169,21 @@ class Broker:
             dwell_s=update.dwell_s,
             updated_by=updated_by,
         )
+        try:
+            self._audit(
+                AuditEvent.POLICY_CHANGED,
+                None,
+                _policy_change("ui", updated_by, pattern, current, replacement),
+            )
+            if self._on_policy_edit is not None:
+                self._on_policy_edit(_as_rule(replacement), updated_by)
+        except Exception:
+            _log.exception("policy edit for %r refused: not recorded", pattern)
+            raise HTTPException(
+                status_code=503, detail="policy edit not recorded"
+            ) from None
+        if self._on_policy_edit is not None:
+            self._unwritten_blocks.pop(pattern, None)
         for index, row in enumerate(self._policies):
             if row.tool_pattern == pattern:
                 self._policies[index] = replacement
@@ -1166,6 +1256,45 @@ def _as_rule(row: _PolicyRow) -> PolicyRule:
         relay_gated=row.relay_gated,
         dwell_s=row.dwell_s,
     )
+
+
+def _policy_change(
+    source: str,
+    updated_by: str,
+    tool_pattern: str,
+    before: _PolicyRow | None,
+    after: _PolicyRow,
+) -> dict[str, object]:
+    """spec/05 E-2: the `policy_changed` payload."""
+    return {
+        "source": source,
+        "updated_by": updated_by,
+        "tool_pattern": tool_pattern,
+        "before": None if before is None else _policy_row(before),
+        "after": _policy_row(after),
+    }
+
+
+def _policy_row(row: _PolicyRow) -> dict[str, object]:
+    return {
+        "action": PolicyAction(row.action).value,
+        "min_dial": row.min_dial,
+        "relay_gated": row.relay_gated,
+        "dwell_s": row.dwell_s,
+    }
+
+
+def _storable_pattern(pattern: str) -> str:
+    """The path pattern is the `policies` primary key, bounded like NEVER's (L-1).
+
+    Unbounded, or carrying a character Postgres text refuses, an edit could
+    be audited and then never stored. The bound is the one `ApprovalIn` puts
+    on the pattern a NEVER row stores, in UTF-8.
+    """
+    _check_text(pattern)
+    if len(pattern.encode("utf-8")) > MAX_TOOL_PATTERN_BYTES:
+        raise ValueError("tool_pattern is too large to record")
+    return pattern
 
 
 def _allowed_routes(scope: str) -> set[tuple[str, str]]:
@@ -1402,6 +1531,7 @@ def create_app(
     host_loop: bool = False,
     triage_executor: Executor | None = None,
     on_policy_write: Callable[[PolicyRule, str], None] | None = None,
+    on_policy_edit: Callable[[PolicyRule, str], None] | None = None,
 ) -> FastAPI:
     """Build a FastAPI app with injected doubles; tokens are minted if omitted."""
 
@@ -1419,6 +1549,7 @@ def create_app(
         tokens=tokens,
         triage_executor=triage_executor,
         on_policy_write=on_policy_write,
+        on_policy_edit=on_policy_edit,
     )
 
     app = FastAPI(
@@ -1486,6 +1617,10 @@ def create_app(
     ) -> dict[str, object]:
         scope = _require(request, "ui")
         broker.require_csrf(request)
+        try:
+            _storable_pattern(pattern)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
         broker.upsert_policy(pattern, body, updated_by=scope)
         return broker.policies_payload()
 
