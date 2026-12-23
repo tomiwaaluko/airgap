@@ -38,15 +38,35 @@ and pending cap (L-3). E-1, E-4, I-9, L-1 and L-2 needed no further code.
    read as the smallest among the matching *relay-gated* rows. Read as all
    matching rows, a non-gated `*` row's default 60 s would cap every gated
    cycle.
-2. **E-2 and a NEVER whose `policy_changed` row cannot be written.** Read
-   literally ("refused and changes nothing"), the block is not applied or
-   stored; the human's DENY still stands and releases the caller. The tool is
-   not blocked, which T4 would want, but the table never differs from what the
-   chain records.
-3. **E-2 audit-then-store.** When the audit row is written and the store write
-   then fails, the edit is refused with `503`, but the chain keeps a
-   `policy_changed` row for an edit that never took effect. No event records
-   the refusal.
+2. **E-2 and a NEVER whose `policy_changed` row cannot be written.** Changed
+   after review of #29. Read literally, the block was not applied and was
+   then forgotten: with a `db.*` row letting the Warden auto-approve below
+   the dial, the tool's next retries came back `approved` by `warden_auto`.
+   The block now stays pending until its row is written. `pump` retries it
+   before arming, and only once the row lands is the block applied, are the
+   queued requests it covers refused, and is it stored. Until then no request
+   for the tool is auto-approved or armed: one decided meanwhile is escalated
+   and held in the queue, which arms other tools past it, and the landed
+   block refuses it. `request_created` failing does not cover this, because
+   the store can recover between a failed retry and a new request. A stored
+   `PUT` to the block's pattern cancels it, and the held requests go to a
+   human under the edit. The table still never differs from what the chain
+   records. Left to a human: a block still pending at a restart is lost,
+   since it never had an audit row, and held requests count towards the
+   pending cap until the block lands or they expire.
+3. **E-2 audit-then-store.** Changed after review of #29 for `PUT`: the
+   `policy_changed` row and the stored row are written in one transaction,
+   the audit row first (`audit.append_in`), with the policy write's lock and
+   statement timeouts set after it. A refused store keeps neither, and
+   `GET /audit` lists the row only once it is committed. This reads "written
+   before the edit takes effect and before the row is stored" (spec/05) as
+   inserted first and committed together, so no stored row lacks its audit
+   row. Not applied to NEVER: there "the block takes effect in the running
+   broker first; a failed write is logged and retried" (spec/05), so its row
+   must commit before, and apart from, the store write. A NEVER
+   `policy_changed` row always records a block that took effect in the
+   running broker; only a restart before a retry stores it leaves the chain
+   ahead of the table, and that is logged.
 4. **E-2 coverage.** `scripts/seed_demo.py` inserts missing `policies` rows
    with no `policy_changed` row, and the payload's `source` admits only `ui`
    and `never`.

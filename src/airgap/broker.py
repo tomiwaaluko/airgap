@@ -317,7 +317,8 @@ class Broker:
         tokens: Mapping[str, str] | None = None,
         triage_executor: Executor | None = None,
         on_policy_write: Callable[[PolicyRule, str], None] | None = None,
-        on_policy_edit: Callable[[PolicyRule, str], None] | None = None,
+        on_policy_edit: Callable[[PolicyRule, str, Mapping[str, object]], None]
+        | None = None,
     ) -> None:
         self.supervisor = supervisor
         self._warden = warden
@@ -360,6 +361,8 @@ class Broker:
         self._started = False
         self._hold_arm_until = 0.0
         self._never_requests: set[str] = set()
+        self._unaudited_blocks: dict[str, str] = {}
+        self._block_audit_retry_at = 0.0
         self._unwritten_blocks: dict[str, PolicyRule] = {}
         self._block_write_retry_at = 0.0
         self.audit_events: list[tuple[str, str | None, object]] = []
@@ -441,9 +444,16 @@ class Broker:
             )
 
     async def pump(self) -> None:
-        """Advance watchdog, expiry, FIFO arming and NEVER retries from the clock."""
+        """Advance watchdog, expiry, FIFO arming and NEVER retries from the clock.
+
+        A NEVER block still waiting for its audit row is retried before
+        arming, so a block that lands refuses its queued requests before any
+        of them could reach the device.
+        """
         await self.supervisor.check_watchdog()
         await self._expire_due()
+        if self._unaudited_blocks and self._clock() >= self._block_audit_retry_at:
+            self._retry_block_audits()
         await self._try_arm_next()
         if self._unwritten_blocks and self._clock() >= self._block_write_retry_at:
             self._write_blocks(list(self._unwritten_blocks))
@@ -533,6 +543,13 @@ class Broker:
 
         The Warden's words are escaped again before they are audited, so the
         chain never depends on whoever built the triage result.
+
+        A tool whose NEVER block still waits for its audit row is never
+        auto-approved. `request_created` failing does not cover it: the store
+        can recover between a failed retry and this request, or refuse only
+        the block's row. Escalated, the request is queued and held off the
+        device until the block lands and refuses it, or a stored edit to the
+        pattern cancels the block and it goes to a human.
         """
         self._audit(
             AuditEvent.REQUEST_CREATED,
@@ -546,6 +563,10 @@ class Broker:
         triage = await self._run_triage(row)
         rule = self._current_rule(row.tool_name)
         resolved = resolve(triage.resolved, rule, self._dial)
+        if resolved is PolicyAction.AUTO_APPROVE and self._awaits_block_audit(
+            row.tool_name
+        ):
+            resolved = PolicyAction.ESCALATE
         reasoning = recordable_text(triage.assessment.reasoning)
         row.risk_class = recordable_text(triage.assessment.risk_class)
         row.reasoning = reasoning
@@ -681,7 +702,11 @@ class Broker:
 
     async def _drive_arm_locked(self, request_id: str) -> None:
         row = self.store.get(request_id)
-        if row is None or row.verdict is not None:
+        if (
+            row is None
+            or row.verdict is not None
+            or self._awaits_block_audit(row.tool_name)
+        ):
             return
         first = self._armed_id != request_id
         if first:
@@ -726,15 +751,11 @@ class Broker:
                 return
             while True:
                 self._resolve_blocked_queue()
-                if not self._queue:
+                row = self._next_armable()
+                if row is None:
                     return
-                request_id = self._queue[0]
-                row = self.store.get(request_id)
-                if row is None or row.verdict is not None:
-                    self._queue.popleft()
-                    continue
                 try:
-                    await self._drive_arm_locked(request_id)
+                    await self._drive_arm_locked(row.id)
                 except SupervisorRejection:
                     if self.supervisor.healthy:
                         return
@@ -747,6 +768,25 @@ class Broker:
                     )
                     continue
                 return
+
+    def _next_armable(self) -> StoredRequest | None:
+        """The first queued request no unaudited NEVER block holds back.
+
+        Held at the head, one tool's requests would stall every tool queued
+        behind them until the block landed, so they are passed over in place.
+        """
+        for request_id in list(self._queue):
+            row = self.store.get(request_id)
+            if row is None or row.verdict is not None:
+                self._queue.remove(request_id)
+                continue
+            if not self._awaits_block_audit(row.tool_name):
+                return row
+        return None
+
+    def _awaits_block_audit(self, tool_name: str) -> bool:
+        """A NEVER row matches its tool name and no other, so this is exact."""
+        return literal_pattern(tool_name) in self._unaudited_blocks
 
     async def _send_armed_actuators(self, row: StoredRequest) -> None:
         """Only known low or medium risk earns the action on the LCD.
@@ -820,7 +860,9 @@ class Broker:
         Nothing awaits between the block and the release, so no request can
         see the tool unblocked. The store is the slowest step and may fail, so
         the human's verdict, and the refusal of every queued request the
-        block now covers, never wait on it.
+        block now covers, never wait on it. Neither does the block's audit
+        row: a block whose row fails stays pending and holds the tool's
+        requests until `pump` writes it.
         """
         row = self.store.get(request_id)
         if row is None or row.verdict is not None:
@@ -961,8 +1003,9 @@ class Broker:
 
         A request queued before NEVER, or before an edit to `block`, kept its
         place and armed after the dead time, so an APPROVE press on it
-        approved the tool the human had refused. It runs inside a NEVER press
-        and before every arm, never in an HTTP handler: spec/03 lets no HTTP
+        approved the tool the human had refused. It runs inside a NEVER press,
+        when `pump` lands a NEVER whose audit row failed, and before every
+        arm, never in an HTTP handler: spec/03 lets no HTTP
         surface resolve a request, so an edit is only seen at the next arm. A
         refusal whose audit fails still releases its caller (F8) and is
         logged rather than raised, so it cannot abort the press or the arm.
@@ -997,12 +1040,16 @@ class Broker:
                 _log.exception("refusal of blocked request %s not audited", row.id)
 
     def _block_tool(self, pressed: StoredRequest) -> PolicyRule | None:
-        """Audit the block, then apply it in place; unaudited, it changes nothing.
+        """Audit the block, then apply it in place; unaudited, it waits.
 
         spec/05 E-2: `policy_changed` is written before an edit takes effect,
-        and an edit whose audit row cannot be written is refused. The human's
-        DENY still stands and releases the caller; only the block, which the
-        chain would not show, is neither applied nor stored.
+        and an edit whose audit row cannot be written changes nothing. Logged
+        and dropped, though, the block was simply gone: the tool's next
+        requests resolved against the old table, and with a permissive row
+        the Warden auto-approved the tool the human had just said NEVER to,
+        against DESIGN T4. So the block stays pending, `pump` retries its row,
+        and until the row lands no request for the tool is auto-approved or
+        armed (`_awaits_block_audit`). The human's DENY stands either way.
 
         Deleting the exact row and appending the block let whatever broader row
         sat behind it win instead. Every matching row now narrows (E-3), so
@@ -1012,6 +1059,18 @@ class Broker:
         NEVER persist (T4).
         """
         pattern = literal_pattern(pressed.tool_name)
+        self._unaudited_blocks[pattern] = pressed.id
+        return self._audit_block(pattern)
+
+    def _audit_block(self, pattern: str) -> PolicyRule | None:
+        """Write a pending block's row against the table as it is now.
+
+        `before` is read at the write, not at the press, because the write is
+        when the edit takes effect. An edit to the pattern in between cancels
+        the block (`upsert_policy`), so only edits to other patterns can have
+        run since, and they leave this row alone.
+        """
+        pressed_id = self._unaudited_blocks[pattern]
         current = next(
             (row for row in self._policies if row.tool_pattern == pattern), None
         )
@@ -1029,16 +1088,19 @@ class Broker:
         try:
             self._audit(
                 AuditEvent.POLICY_CHANGED,
-                pressed.id,
+                pressed_id,
                 _policy_change("never", "system", pattern, current, blocked),
             )
         except Exception:
             _log.exception(
-                "NEVER block for %r not applied: its policy_changed row was "
-                "not recorded",
+                "NEVER block for %r not applied: its policy_changed row was not "
+                "recorded; requests for the tool are held until it is, retrying "
+                "every %.0f s",
                 pattern,
+                POLICY_WRITE_RETRY_S,
             )
             return None
+        del self._unaudited_blocks[pattern]
         if current is None:
             self._policies.append(blocked)
         for index, row in enumerate(self._policies):
@@ -1047,6 +1109,31 @@ class Broker:
                     row, action=PolicyAction.BLOCK, updated_by="system"
                 )
         return _as_rule(blocked)
+
+    def _retry_block_audits(self) -> None:
+        """Land every NEVER block whose audit row failed, then act on it.
+
+        Only once its row is written does a block apply, refuse the queued
+        requests it covers, and go to the store: the order a press whose row
+        was written at once takes. A restart loses a block still pending
+        here; with no audit row it never became an edit.
+        """
+        failed = False
+        for pattern in list(self._unaudited_blocks):
+            blocked = self._audit_block(pattern)
+            if blocked is None:
+                failed = True
+                continue
+            self._resolve_blocked_queue()
+            self._persist_block(blocked)
+        if failed:
+            self._block_audit_retry_at = self._clock() + POLICY_WRITE_RETRY_S
+            _log.error(
+                "%d NEVER block(s) not audited, so not applied, and lost on "
+                "restart: %s",
+                len(self._unaudited_blocks),
+                ", ".join(repr(pattern) for pattern in self._unaudited_blocks),
+            )
 
     def _persist_block(self, rule: PolicyRule) -> None:
         """Store only this press's block here; `pump` retries the others.
@@ -1149,14 +1236,20 @@ class Broker:
     def upsert_policy(
         self, pattern: str, update: PolicyUpdate, *, updated_by: str
     ) -> None:
-        """Audit, store, then apply (spec/03 E-2); unrecorded, it is a 503.
+        """Audit and store, then apply (spec/03 E-2); unrecorded, it is a 503.
 
         Unaudited, a widening edit left no trace (DESIGN N-T8); unstored, a
-        dashboard block was gone after a restart, a quiet fail-open. Nothing
-        here awaits, so no request resolves against a half-made edit. A
-        stored edit cancels a NEVER block for the same pattern still waiting
-        to be stored, which would otherwise overwrite the newer edit later.
-        The row is edited where it stands.
+        dashboard block was gone after a restart, a quiet fail-open. With a
+        store, `on_policy_edit` takes the `policy_changed` row with the edit
+        and writes both in one transaction, row first: written apart, a
+        refused store left the chain recording an edit that never happened.
+        Without one, the row goes through `on_audit` alone. `GET /audit`
+        lists the row only once it is written. Nothing here awaits, so no
+        request resolves against a half-made edit.
+
+        An applied edit cancels a NEVER block for the same pattern still
+        waiting to be audited or stored, which would otherwise overwrite the
+        newer edit later. The row is edited where it stands.
         """
         current = next(
             (row for row in self._policies if row.tool_pattern == pattern), None
@@ -1169,21 +1262,21 @@ class Broker:
             dwell_s=update.dwell_s,
             updated_by=updated_by,
         )
+        change = _policy_change("ui", updated_by, pattern, current, replacement)
         try:
-            self._audit(
-                AuditEvent.POLICY_CHANGED,
-                None,
-                _policy_change("ui", updated_by, pattern, current, replacement),
-            )
-            if self._on_policy_edit is not None:
-                self._on_policy_edit(_as_rule(replacement), updated_by)
+            if self._on_policy_edit is None:
+                self._audit(AuditEvent.POLICY_CHANGED, None, change)
+            else:
+                self._on_policy_edit(_as_rule(replacement), updated_by, change)
         except Exception:
             _log.exception("policy edit for %r refused: not recorded", pattern)
             raise HTTPException(
                 status_code=503, detail="policy edit not recorded"
             ) from None
         if self._on_policy_edit is not None:
+            self.audit_events.append((str(AuditEvent.POLICY_CHANGED), None, change))
             self._unwritten_blocks.pop(pattern, None)
+        self._unaudited_blocks.pop(pattern, None)
         for index, row in enumerate(self._policies):
             if row.tool_pattern == pattern:
                 self._policies[index] = replacement
@@ -1531,7 +1624,8 @@ def create_app(
     host_loop: bool = False,
     triage_executor: Executor | None = None,
     on_policy_write: Callable[[PolicyRule, str], None] | None = None,
-    on_policy_edit: Callable[[PolicyRule, str], None] | None = None,
+    on_policy_edit: Callable[[PolicyRule, str, Mapping[str, object]], None]
+    | None = None,
 ) -> FastAPI:
     """Build a FastAPI app with injected doubles; tokens are minted if omitted."""
 

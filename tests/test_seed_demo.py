@@ -25,6 +25,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.sql.elements import TextClause
 from test_supervisor import AutoAckTransport, Clock
 
+from airgap.audit import verify_chain
 from airgap.broker import (
     MAX_TOOL_PATTERN_BYTES,
     ApprovalIn,
@@ -747,19 +748,20 @@ def _sqlstate(exc: BaseException | None) -> object:
 
 
 def _write_behind_a_held_row_lock(
-    write: object,
+    write: object, *extra: object
 ) -> tuple[bool, BaseException | None]:
-    """Run one NEVER write while another transaction holds the row it updates.
+    """Run one policy write while another transaction holds the row it updates.
 
     Returns whether the write was still waiting after 5 s, and what it raised.
     The lock is released either way, so a write that waited still finishes.
+    `extra` follows the rule and `updated_by`, as a dashboard edit's row does.
     """
     assert callable(write)
     outcome: list[BaseException | None] = []
 
     def attempt() -> None:
         try:
-            write(_policy("db.drop_table", PolicyAction.BLOCK), "system")
+            write(_policy("db.drop_table", PolicyAction.BLOCK), "system", *extra)
         except Exception as exc:
             outcome.append(exc)
         else:
@@ -951,9 +953,24 @@ def test_the_seed_reports_the_policies_table_it_leaves(
 def test_live_broker_wires_the_policy_edit_store(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """spec/03 E-2: a dashboard edit is stored whole, under the same timeouts."""
+    """spec/03 E-2: a dashboard edit is stored whole, under the same timeouts.
+
+    Its `policy_changed` row is chained first, in the same transaction, and
+    the timeouts are set after it, so they bound the policy write alone.
+    """
     executed: list[object] = []
     captured: dict[str, object] = {}
+    sessions: list[_RecordingSession] = []
+
+    def recording_session() -> _RecordingSession:
+        session = _RecordingSession(executed)
+        sessions.append(session)
+        return session
+
+    def chained(
+        session: object, event: AuditEvent, request_id: str | None, payload: object
+    ) -> None:
+        executed.append(("append_in", session, event, request_id, payload))
 
     def fake_create_app(**kwargs: object) -> object:
         captured.update(kwargs)
@@ -969,9 +986,8 @@ def test_live_broker_wires_the_policy_edit_store(
     monkeypatch.setattr(
         run_broker, "SerialTransport", lambda port: _QueuedBootTransport([_BOOT])
     )
-    monkeypatch.setattr(
-        run_broker, "session_factory", lambda: lambda: _RecordingSession(executed)
-    )
+    monkeypatch.setattr(run_broker, "session_factory", lambda: recording_session)
+    monkeypatch.setattr(run_broker, "append_in", chained)
     monkeypatch.setattr(
         run_broker, "load_demo_state", lambda session: ([], RequestStore())
     )
@@ -985,6 +1001,8 @@ def test_live_broker_wires_the_policy_edit_store(
     edit = captured["on_policy_edit"]
     assert callable(edit)
     assert edit is not captured["on_policy_write"]
+    change = {"source": "ui", "tool_pattern": "pump.*"}
+    opened = len(sessions)
     edit(
         PolicyRule(
             tool_pattern="pump.*",
@@ -994,9 +1012,18 @@ def test_live_broker_wires_the_policy_edit_store(
             dwell_s=45,
         ),
         "ui",
+        change,
     )
-    assert len(executed) == 2
-    timeouts, statement = executed
+    assert len(sessions) == opened + 1
+    assert len(executed) == 3
+    chain_row, timeouts, statement = executed
+    assert chain_row == (
+        "append_in",
+        sessions[-1],
+        AuditEvent.POLICY_CHANGED,
+        None,
+        change,
+    )
     assert isinstance(timeouts, TextClause)
     compiled_timeouts = timeouts.compile(dialect=postgresql.dialect())
     assert compiled_timeouts.params == {
@@ -1025,7 +1052,10 @@ def test_live_broker_wires_the_policy_edit_store(
 def test_a_dashboard_edit_is_stored_whole_and_survives_a_restart(
     empty_demo_tables: None,
 ) -> None:
-    """Kept in memory only, a dashboard block was gone after a restart (E-2)."""
+    """Kept in memory only, a dashboard block was gone after a restart (E-2).
+
+    Each stored edit has its `policy_changed` row in the chain beside it.
+    """
     _stored_policy(
         "pump.start",
         min_dial=5,
@@ -1089,15 +1119,38 @@ def test_a_dashboard_edit_is_stored_whole_and_survives_a_restart(
         "pump.start": (PolicyAction.BLOCK.value, 3, True, 30, "ui"),
         "lamp.*": (PolicyAction.ESCALATE.value, 7, True, 15, "ui"),
     }
+    assert [
+        (event, request_id, payload["tool_pattern"], payload["after"]["action"])
+        for event, request_id, payload in _chained()
+    ] == [
+        ("policy_changed", None, "pump.start", "block"),
+        ("policy_changed", None, "lamp.*", "escalate"),
+    ]
+    assert verify_chain() == (True, None)
     rule = strictest_rule("pump.start", reloaded)
     for dial in range(11):
         assert resolve(PolicyAction.AUTO_APPROVE, rule, dial) is PolicyAction.BLOCK
 
 
+@pytest.mark.parametrize(
+    ("lock_timeout_ms", "statement_timeout_ms", "sqlstate"),
+    [
+        (run_broker.POLICY_WRITE_LOCK_TIMEOUT_MS, 60_000, "55P03"),
+        (60_000, 200, "57014"),
+    ],
+    ids=("lock-timeout", "statement-timeout"),
+)
 def test_a_dashboard_edit_behind_a_held_row_lock_fails_fast_and_stores_nothing(
     empty_demo_tables: None,
+    lock_timeout_ms: int,
+    statement_timeout_ms: int,
+    sqlstate: str,
 ) -> None:
-    """The edit store runs on the event loop inside the PUT, like NEVER's."""
+    """The edit store runs on the event loop inside the PUT, like NEVER's.
+
+    Either timeout cancels the whole transaction, so the `policy_changed`
+    row written ahead of the policy row is not kept either (open point 3).
+    """
     _stored_policy(
         "db.drop_table",
         min_dial=0,
@@ -1107,10 +1160,149 @@ def test_a_dashboard_edit_behind_a_held_row_lock_fails_fast_and_stores_nothing(
     )
 
     waited, raised = _write_behind_a_held_row_lock(
-        run_broker.policy_editor(session_factory())
+        run_broker.policy_editor(
+            session_factory(),
+            lock_timeout_ms=lock_timeout_ms,
+            statement_timeout_ms=statement_timeout_ms,
+        ),
+        _EDIT_CHANGE,
     )
 
     assert not waited, "the policy edit waited on a held row lock"
     assert isinstance(raised, DBAPIError), raised
-    assert _sqlstate(raised) == "55P03", raised
+    assert _sqlstate(raised) == sqlstate, raised
     assert _stored_action("db.drop_table") == PolicyAction.ESCALATE.value
+    assert _chained() == []
+    assert verify_chain() == (True, None)
+
+
+_EDIT_CHANGE: dict[str, object] = {
+    "source": "ui",
+    "updated_by": "ui",
+    "tool_pattern": "db.drop_table",
+    "before": None,
+    "after": {"action": "block", "min_dial": 0, "relay_gated": False, "dwell_s": 60},
+}
+
+
+def _chained() -> list[tuple[str, str | None, dict[str, object]]]:
+    with session_factory()() as session:
+        return [
+            (row.event, row.request_id, row.payload)
+            for row in session.scalars(select(AuditLog).order_by(AuditLog.seq))
+        ]
+
+
+def test_a_dashboard_edit_whose_audit_row_fails_stores_nothing(
+    empty_demo_tables: None,
+) -> None:
+    """spec/05 E-2: an edit whose audit row cannot be written changes nothing."""
+    _stored_policy(
+        "db.drop_table",
+        min_dial=0,
+        action=PolicyAction.ESCALATE.value,
+        relay_gated=False,
+        dwell_s=60,
+    )
+    edit = run_broker.policy_editor(session_factory())
+
+    with pytest.raises(DBAPIError):
+        edit(
+            _policy("db.drop_table", PolicyAction.BLOCK),
+            "ui",
+            {**_EDIT_CHANGE, "updated_by": "u\u0000i"},
+        )
+
+    assert _stored_action("db.drop_table") == PolicyAction.ESCALATE.value
+    assert _chained() == []
+
+
+def test_a_put_the_store_refuses_leaves_no_policy_changed_row_in_the_chain(
+    empty_demo_tables: None,
+) -> None:
+    """Open point 3: the chain kept a `policy_changed` row for a refused edit.
+
+    The audit row and the policy row were written in separate transactions,
+    so a store that failed after the audit row left the chain recording an
+    edit that never took effect. Refused now, the edit leaves the chain, the
+    table and the running broker as they were; accepted, it leaves one row.
+    """
+    _stored_policy(
+        "db.drop_table",
+        min_dial=0,
+        action=PolicyAction.ESCALATE.value,
+        relay_gated=False,
+        dwell_s=60,
+    )
+    with session_factory()() as session:
+        rules, _ = run_broker.load_demo_state(session)
+    broker, app = _db_broker(rules, store_edits=True)
+    before = broker.policies_payload()
+    widen = {"action": "auto_approve", "min_dial": 11, "relay_gated": False}
+    statuses: list[int] = []
+    chained_while_refused: list[object] = []
+
+    async def scenario() -> None:
+        await broker.startup()
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://127.0.0.1"
+        ) as client:
+
+            async def put() -> int:
+                response = await client.put(
+                    "/policies/db.drop_table",
+                    json=widen,
+                    headers={
+                        "Authorization": f"Bearer {broker.tokens_by_scope['ui']}",
+                        "Origin": _UI_ORIGIN,
+                        "X-CSRF-Token": "csrf-test",
+                    },
+                )
+                return response.status_code
+
+            holder = session_factory()()
+            try:
+                holder.execute(
+                    select(Policy)
+                    .where(Policy.tool_pattern == "db.drop_table")
+                    .with_for_update()
+                )
+                statuses.append(await put())
+                chained_while_refused.extend(_chained())
+                assert broker.policies_payload() == before
+            finally:
+                holder.rollback()
+                holder.close()
+            statuses.append(await put())
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        broker.close()
+
+    assert statuses == [503, 200]
+    assert chained_while_refused == []
+    assert [(event, payload) for event, _, payload in _chained()] == [
+        (
+            "policy_changed",
+            {
+                "source": "ui",
+                "updated_by": "ui",
+                "tool_pattern": "db.drop_table",
+                "before": {
+                    "action": "escalate",
+                    "min_dial": 0,
+                    "relay_gated": False,
+                    "dwell_s": 60,
+                },
+                "after": {
+                    "action": "auto_approve",
+                    "min_dial": 11,
+                    "relay_gated": False,
+                    "dwell_s": 60,
+                },
+            },
+        )
+    ]
+    assert verify_chain() == (True, None)
+    assert _stored_action("db.drop_table") == PolicyAction.AUTO_APPROVE.value

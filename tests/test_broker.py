@@ -41,6 +41,7 @@ from airgap.broker import (
     MAX_RECORD_BYTES,
     MAX_TOOL_ARGS_DEPTH,
     MAX_TOOL_PATTERN_BYTES,
+    POLICY_WRITE_RETRY_S,
     ApprovalIn,
     PolicyUpdate,
     RequestStore,
@@ -170,7 +171,8 @@ def _harness(
     on_audit_hook: Callable[[str], None] | None = None,
     strict_audit: bool = False,
     on_policy_write: Callable[[PolicyRule, str], None] | None = None,
-    on_policy_edit: Callable[[PolicyRule, str], None] | None = None,
+    on_policy_edit: Callable[[PolicyRule, str, Mapping[str, object]], None]
+    | None = None,
 ) -> Harness:
     clock = Clock()
     transport = transport or AutoAckTransport()
@@ -4070,9 +4072,10 @@ def _policy_row(rule: PolicyRule) -> dict[str, object]:
 
 
 def _policy_changes(harness: Harness) -> list[tuple[str | None, object]]:
+    """What `GET /audit` lists: a stored edit writes its row with the edit."""
     return [
         (request_id, payload)
-        for event, request_id, payload in harness.audits
+        for event, request_id, payload in harness.broker.audit_events
         if event == AuditEvent.POLICY_CHANGED
     ]
 
@@ -4090,11 +4093,15 @@ def test_a_policy_edit_is_audited_then_stored_then_applied() -> None:
 
 
 async def _policy_edit_order() -> None:
-    """spec/03 E-2: audit, then the `policies` table, then the live table.
+    """spec/03 E-2: the audit row and the stored row, then the live table.
 
     `PUT /policies/{pattern}` rewrote the in-memory table and audited
     nothing, so a widening was invisible after the fact (DESIGN N-T8), and
     it was never stored, so a dashboard block was gone after a restart.
+    Audited and stored in two writes, a refused store left a
+    `policy_changed` row for an edit that never happened, so the store
+    takes the row with the edit and writes both in one transaction, row
+    first (`run_broker.policy_editor`). Nothing goes through `on_audit`.
     """
     seen: list[tuple[str, object, int]] = []
     holder: list[Harness] = []
@@ -4109,11 +4116,11 @@ async def _policy_edit_order() -> None:
         if name == AuditEvent.POLICY_CHANGED:
             snapshot("audit")
 
-    def edit(rule: PolicyRule, updated_by: str) -> None:
+    def edit(rule: PolicyRule, updated_by: str, change: Mapping[str, object]) -> None:
         snapshot("store")
-        stored.append((rule, updated_by))
+        stored.append((rule, updated_by, dict(change)))
 
-    stored: list[tuple[PolicyRule, str]] = []
+    stored: list[tuple[PolicyRule, str, dict[str, object]]] = []
     harness = _harness(
         policies=(_rule(PolicyAction.AUTO_APPROVE, pattern="db.drop_*"),),
         on_audit_hook=hook,
@@ -4133,25 +4140,17 @@ async def _policy_edit_order() -> None:
         relay_gated=True,
         dwell_s=45,
     )
-    assert seen == [
-        ("audit", [PolicyAction.AUTO_APPROVE], 0),
-        ("store", [PolicyAction.AUTO_APPROVE], 1),
-    ]
-    assert stored == [(edited, "ui")]
-    assert _policy_changes(harness) == [
-        (
-            None,
-            {
-                "source": "ui",
-                "updated_by": "ui",
-                "tool_pattern": "db.drop_*",
-                "before": _policy_row(
-                    _rule(PolicyAction.AUTO_APPROVE, pattern="db.drop_*")
-                ),
-                "after": _policy_row(edited),
-            },
-        )
-    ]
+    change: dict[str, object] = {
+        "source": "ui",
+        "updated_by": "ui",
+        "tool_pattern": "db.drop_*",
+        "before": _policy_row(_rule(PolicyAction.AUTO_APPROVE, pattern="db.drop_*")),
+        "after": _policy_row(edited),
+    }
+    assert seen == [("store", [PolicyAction.AUTO_APPROVE], 0)]
+    assert stored == [(edited, "ui", change)]
+    assert _policy_changes(harness) == [(None, change)]
+    assert AuditEvent.POLICY_CHANGED not in [event for event, _, _ in harness.audits]
     saved = harness.broker.policies_payload()["policies"]
     assert [(row["action"], row["relay_gated"], row["dwell_s"]) for row in saved] == [
         (PolicyAction.ESCALATE, True, 45)
@@ -4191,7 +4190,10 @@ async def _unrecorded_policy_edit(failing: str) -> None:
     """F8 for the table: an edit with no audit row, or no stored row, never applies.
 
     It must not reach the catch-all either, which entered the safe state and
-    released the armed request as link_lost.
+    released the armed request as link_lost. `audit`: no store, and
+    `on_audit` refuses the row. `store`: the one transaction that writes the
+    row and the stored row fails, so neither is kept, and `GET /audit` must
+    not list a row the chain does not hold.
     """
 
     def hook(name: str) -> None:
@@ -4200,15 +4202,13 @@ async def _unrecorded_policy_edit(failing: str) -> None:
 
     stored: list[PolicyRule] = []
 
-    def edit(rule: PolicyRule, updated_by: str) -> None:
-        if failing == "store":
-            raise RuntimeError("policies table unavailable")
-        stored.append(rule)
+    def edit(rule: PolicyRule, updated_by: str, change: Mapping[str, object]) -> None:
+        raise RuntimeError("policies table unavailable")
 
     harness = _harness(
         policies=(_rule(PolicyAction.ESCALATE, pattern="db.*"),),
         on_audit_hook=hook,
-        on_policy_edit=edit,
+        on_policy_edit=edit if failing == "store" else None,
     )
     before = harness.broker.policies_payload()
     async with _client(harness) as client:
@@ -4228,7 +4228,7 @@ async def _unrecorded_policy_edit(failing: str) -> None:
         assert harness.broker.armed_id == armed["request_id"]
         audit = (await client.get("/audit", headers=_auth(harness.ui_ro))).json()
         recorded = [row["event"] for row in audit["events"]]
-        assert (AuditEvent.POLICY_CHANGED in recorded) is (failing == "store")
+        assert AuditEvent.POLICY_CHANGED not in recorded
         await _human_deny(harness, str(armed["request_id"]))
         body = (await asyncio.wait_for(victim, timeout=5)).json()
     assert body["decided_by"] == DecidedBy.HUMAN
@@ -4255,7 +4255,7 @@ async def _stored_edit_cancels_never_retry() -> None:
     edit_up = {"on": False}
     edits: list[str] = []
 
-    def edit(rule: PolicyRule, updated_by: str) -> None:
+    def edit(rule: PolicyRule, updated_by: str, change: Mapping[str, object]) -> None:
         if not edit_up["on"]:
             raise RuntimeError("policies table unavailable")
         edits.append(rule.tool_pattern)
@@ -4339,7 +4339,9 @@ async def _unstorable_put_pattern(pattern: str, status: int) -> None:
     stored: list[str] = []
     harness = _harness(
         strict_audit=True,
-        on_policy_edit=lambda rule, updated_by: stored.append(rule.tool_pattern),
+        on_policy_edit=lambda rule, updated_by, change: stored.append(
+            rule.tool_pattern
+        ),
     )
     async with _client(harness) as client:
         await _startup(harness)
@@ -4448,15 +4450,17 @@ def test_a_never_on_a_tool_with_no_row_is_audited_with_no_before_row() -> None:
     }
 
 
-def test_a_never_whose_policy_change_cannot_be_audited_changes_nothing() -> None:
+def test_an_unaudited_never_changes_nothing_until_its_row_is_written() -> None:
     _run(_unaudited_never())
 
 
 async def _unaudited_never() -> None:
     """spec/05 E-2: an edit whose audit row cannot be written changes nothing.
 
-    The human's DENY still stands and releases the caller; only the block,
-    which the audit chain would not show, is not applied or stored.
+    The human's DENY still stands and releases the caller; the block, which
+    the audit chain would not show, is not applied or stored. It is not
+    forgotten either (DESIGN T4): once its row is written, it applies and is
+    stored, and the retry is refused by it.
     """
     failing = {"on": False}
 
@@ -4487,13 +4491,14 @@ async def _unaudited_never() -> None:
         assert harness.supervisor.healthy is True
         assert harness.broker.armed_id is None
         failing["on"] = False
-        await _release_buttons(harness)
-        retry = asyncio.create_task(_post_approval(client, harness.agent))
-        again = await _wait_armed(harness, client)
-        assert again["tool_name"] == "db.drop_table"
-        await _human_deny(harness, str(again["request_id"]))
-        assert (await asyncio.wait_for(retry, timeout=5)).json()["decided_by"] == (
-            DecidedBy.HUMAN
+        await _keep_link_and_pump(harness, POLICY_WRITE_RETRY_S)
+        assert [(rule.tool_pattern, rule.action) for rule in written] == [
+            ("db.drop_table", PolicyAction.BLOCK)
+        ]
+        retry = (await _post_approval(client, harness.agent)).json()
+        assert (retry["verdict"], retry["decided_by"]) == (
+            Verdict.DENIED,
+            DecidedBy.POLICY,
         )
 
 
@@ -4802,3 +4807,473 @@ async def _queued_then_ungated() -> None:
         await asyncio.wait_for(queued, timeout=5)
 
     assert len(_relay_close_frames(harness)) == 1
+
+
+class SequenceClient:
+    """Answer each Messages call with the next proposal, then repeat the last.
+
+    The call numbered `hold_call` waits on `release`, from the triage thread.
+    """
+
+    def __init__(self, actions: Sequence[str], *, hold_call: int | None = None) -> None:
+        self.messages = self
+        self._replies = [_text_message(_proposal_json(action)) for action in actions]
+        self._calls = 0
+        self._hold_call = hold_call
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def create(self, **kwargs: Any) -> StubMessage:
+        del kwargs
+        call = self._calls
+        self._calls += 1
+        if call == self._hold_call:
+            self.entered.set()
+            self.release.wait(timeout=5)
+        return self._replies[min(call, len(self._replies) - 1)]
+
+
+@dataclass
+class NeverAuditProbe:
+    """A broker whose NEVER `policy_changed` writes fail while `failing["on"]`."""
+
+    harness: Harness
+    failing: dict[str, bool]
+    attempts: list[str]
+    written: list[PolicyRule]
+    warden: SequenceClient
+
+
+_PROBE_POLICIES = (_rule(PolicyAction.AUTO_APPROVE, pattern="db.*", min_dial=11),)
+
+
+def _never_audit_probe(
+    *,
+    actions: Sequence[str] = ("escalate", "auto_approve"),
+    hold_call: int | None = None,
+    inline_triage: bool = True,
+    on_policy_edit: Callable[[PolicyRule, str, Mapping[str, object]], None]
+    | None = None,
+) -> NeverAuditProbe:
+    """The reviewer's probe: `db.*` lets the Warden auto-approve below dial 11.
+
+    The Warden escalates the first request, so a human sees it, and proposes
+    auto_approve for every later one. Only `policy_changed` rows written
+    through `on_audit` fail, which is every NEVER row; a stored dashboard
+    edit writes its own row with the edit (E-2).
+    """
+    failing = {"on": False}
+    attempts: list[str] = []
+    written: list[PolicyRule] = []
+
+    def hook(name: str) -> None:
+        if name != AuditEvent.POLICY_CHANGED:
+            return
+        attempts.append("failed" if failing["on"] else "written")
+        if failing["on"]:
+            raise RuntimeError("audit store unavailable")
+
+    warden = SequenceClient(actions, hold_call=hold_call)
+    harness = _harness(
+        policies=_PROBE_POLICIES,
+        warden=Warden(warden, RecordingSession()),
+        inline_triage=inline_triage,
+        on_audit_hook=hook,
+        on_policy_write=lambda rule, updated_by: written.append(rule),
+        on_policy_edit=on_policy_edit,
+        strict_audit=True,
+    )
+    return NeverAuditProbe(harness, failing, attempts, written, warden)
+
+
+def _approvals(harness: Harness) -> list[str | None]:
+    return [
+        request_id
+        for event, request_id, payload in harness.audits
+        if event == AuditEvent.RESOLVED
+        and isinstance(payload, Mapping)
+        and payload.get("verdict") == Verdict.APPROVED
+    ]
+
+
+def _queued_ids(harness: Harness) -> list[str]:
+    queue = cast(list[dict[str, object]], harness.broker.pending_payload()["queue"])
+    return [str(item["request_id"]) for item in queue]
+
+
+def _arm_frames_for(harness: Harness, request_ids: Sequence[str]) -> list[object]:
+    return [
+        frame
+        for frame in _frames(harness.transport)
+        if frame.get("cmd") == "arm" and frame.get("req") in request_ids
+    ]
+
+
+def _warden_verdict_of(harness: Harness, request_id: str) -> tuple[object, object]:
+    payload = next(
+        cast(dict[str, object], payload)
+        for event, rid, payload in harness.audits
+        if event == AuditEvent.WARDEN_VERDICT and rid == request_id
+    )
+    return payload["proposal"], payload["resolved"]
+
+
+def _event_index(harness: Harness, event: str, request_id: str | None) -> int:
+    return [(name, rid) for name, rid, _ in harness.audits].index((event, request_id))
+
+
+def _never_block_change(pressed: str) -> tuple[str, dict[str, object]]:
+    return (
+        pressed,
+        {
+            "source": "never",
+            "updated_by": "system",
+            "tool_pattern": "db.drop_table",
+            "before": None,
+            "after": {
+                "action": "block",
+                "min_dial": 0,
+                "relay_gated": False,
+                "dwell_s": 60,
+            },
+        },
+    )
+
+
+async def _never_unrecorded(probe: NeverAuditProbe, client: AsyncClient) -> str:
+    """Arm the first request, then press NEVER while `policy_changed` fails."""
+    harness = probe.harness
+    first = asyncio.create_task(_post_approval(client, harness.agent))
+    armed = await _wait_armed(harness, client)
+    pressed = str(armed["request_id"])
+    probe.failing["on"] = True
+    await _human_deny(harness, pressed, which="never")
+    body = (await asyncio.wait_for(first, timeout=5)).json()
+    assert (body["verdict"], body["decided_by"]) == (Verdict.DENIED, DecidedBy.HUMAN)
+    return pressed
+
+
+def test_an_unaudited_never_holds_every_retry_until_its_row_lands() -> None:
+    _run(_unaudited_never_holds_retries())
+
+
+async def _unaudited_never_holds_retries() -> None:
+    """A NEVER whose `policy_changed` row failed was logged and forgotten.
+
+    With `db.*` letting the Warden auto-approve below dial 11, the next
+    retries of the tool the human had just said NEVER to came back
+    approved, decided by `warden_auto`. The block now waits for its row:
+    every retry is kept from auto-approve and from the device, and once the
+    row lands the block applies, refuses them, and is stored (spec/05 E-2,
+    DESIGN T4).
+    """
+    probe = _never_audit_probe()
+    harness = probe.harness
+    before = harness.broker.policies_payload()
+    async with _client(harness) as client:
+        await _startup(harness)
+        pressed = await _never_unrecorded(probe, client)
+        await _release_buttons(harness)
+        retries = [
+            asyncio.create_task(_post_approval(client, harness.agent)) for _ in range(3)
+        ]
+        await _wait_for(lambda: len(_queued_ids(harness)) == 3, steps=2000)
+        held = _queued_ids(harness)
+        for _ in range(3):
+            await _keep_link_and_pump(harness, POLICY_WRITE_RETRY_S)
+
+        assert not [task for task in retries if task.done()]
+        assert _queued_ids(harness) == held
+        assert harness.broker.armed_id is None
+        assert _arm_frames_for(harness, held) == []
+        assert _approvals(harness) == []
+        assert [_warden_verdict_of(harness, rid) for rid in held] == [
+            (PolicyAction.AUTO_APPROVE.value, PolicyAction.ESCALATE.value)
+        ] * 3
+        assert harness.broker.policies_payload() == before
+        assert probe.written == []
+        assert _policy_changes(harness) == []
+        assert probe.attempts.count("failed") > 1, "the block was never retried"
+
+        probe.failing["on"] = False
+        await _keep_link_and_pump(harness, POLICY_WRITE_RETRY_S)
+        bodies = [(await asyncio.wait_for(task, timeout=5)).json() for task in retries]
+        later = (await _post_approval(client, harness.agent)).json()
+
+    assert [(body["verdict"], body["decided_by"]) for body in bodies] == [
+        (Verdict.DENIED, DecidedBy.POLICY)
+    ] * 3
+    assert (later["verdict"], later["decided_by"]) == (
+        Verdict.DENIED,
+        DecidedBy.POLICY,
+    )
+    assert _approvals(harness) == []
+    assert _policy_changes(harness) == [_never_block_change(pressed)]
+    assert [(rule.tool_pattern, rule.action) for rule in probe.written] == [
+        ("db.drop_table", PolicyAction.BLOCK)
+    ]
+    landed = _event_index(harness, AuditEvent.POLICY_CHANGED, pressed)
+    for body in bodies:
+        assert _event_index(harness, AuditEvent.RESOLVED, body["request_id"]) > landed
+    assert harness.supervisor.healthy is True
+
+
+def test_a_request_made_once_the_audit_store_recovers_still_waits_for_the_block() -> (
+    None
+):
+    _run(_request_after_recovery_waits())
+
+
+async def _request_after_recovery_waits() -> None:
+    """`request_created` failing does not cover a store that came back.
+
+    The retry of the block failed, the audit store then recovered, and a new
+    request arrived before the next retry was due: its `request_created`
+    and `warden_verdict` rows were written, so nothing refused it, and it was
+    auto-approved against a NEVER the human had pressed. It waits instead,
+    and is refused by the block when the block's row lands.
+    """
+    probe = _never_audit_probe()
+    harness = probe.harness
+    async with _client(harness) as client:
+        await _startup(harness)
+        pressed = await _never_unrecorded(probe, client)
+        await _release_buttons(harness)
+        assert probe.attempts == ["failed", "failed"]
+
+        probe.failing["on"] = False
+        retry = asyncio.create_task(_post_approval(client, harness.agent))
+        await _wait_for(lambda: len(_queued_ids(harness)) == 1, steps=2000)
+        [held] = _queued_ids(harness)
+        assert not retry.done()
+        assert harness.broker.armed_id is None
+        assert _approvals(harness) == []
+        assert probe.attempts == ["failed", "failed"]
+
+        await _keep_link_and_pump(harness, POLICY_WRITE_RETRY_S)
+        body = (await asyncio.wait_for(retry, timeout=5)).json()
+
+    assert body["request_id"] == held
+    assert (body["verdict"], body["decided_by"]) == (Verdict.DENIED, DecidedBy.POLICY)
+    assert (
+        _event_index(harness, AuditEvent.REQUEST_CREATED, held)
+        < _event_index(harness, AuditEvent.POLICY_CHANGED, pressed)
+        < _event_index(harness, AuditEvent.RESOLVED, held)
+    )
+    assert _arm_frames_for(harness, [held]) == []
+    assert _approvals(harness) == []
+
+
+@pytest.mark.parametrize("lands", [True, False], ids=("lands", "still-failing"))
+def test_a_request_in_triage_when_the_block_is_retried_is_never_approved(
+    lands: bool,
+) -> None:
+    _run(_request_in_triage_during_retry(lands))
+
+
+async def _request_in_triage_during_retry(lands: bool) -> None:
+    """Triage runs off the loop, so a retry can land, or fail, during it.
+
+    Landed, the block is in the table triage resolves against afterwards.
+    Still failing, the request is held, as one that finished triage first.
+    """
+    probe = _never_audit_probe(hold_call=1, inline_triage=False)
+    harness = probe.harness
+    try:
+        await _startup(harness)
+        first = asyncio.create_task(
+            harness.broker.request_approval(ApprovalIn.model_validate(AGENT_BODY))
+        )
+        await asyncio.wait_for(_until(lambda: _arm_frame_sent(harness)), timeout=5)
+        pressed = str(harness.broker.armed_id)
+        probe.failing["on"] = True
+        await _human_deny(harness, pressed, which="never")
+        out = await asyncio.wait_for(first, timeout=5)
+        assert out.decided_by == DecidedBy.HUMAN
+        await _release_buttons(harness)
+
+        retry = asyncio.create_task(
+            harness.broker.request_approval(ApprovalIn.model_validate(AGENT_BODY))
+        )
+        assert await asyncio.to_thread(probe.warden.entered.wait, 5)
+        probe.failing["on"] = not lands
+        await _keep_link_and_pump(harness, POLICY_WRITE_RETRY_S)
+        blocked = [
+            row["action"]
+            for row in harness.broker.policies_payload()["policies"]
+            if row["tool_pattern"] == "db.drop_table"
+        ]
+        assert blocked == ([PolicyAction.BLOCK] if lands else [])
+        probe.warden.release.set()
+
+        if not lands:
+            await asyncio.wait_for(
+                _until(lambda: len(_queued_ids(harness)) == 1), timeout=5
+            )
+            [held] = _queued_ids(harness)
+            assert _warden_verdict_of(harness, held) == (
+                PolicyAction.AUTO_APPROVE.value,
+                PolicyAction.ESCALATE.value,
+            )
+            assert not retry.done()
+            assert harness.broker.armed_id is None
+            probe.failing["on"] = False
+            await _keep_link_and_pump(harness, POLICY_WRITE_RETRY_S)
+        out = await asyncio.wait_for(retry, timeout=5)
+    finally:
+        harness.broker.close()
+
+    assert (out.verdict, out.decided_by) == (Verdict.DENIED, DecidedBy.POLICY)
+    if lands:
+        assert _warden_verdict_of(harness, out.request_id) == (
+            PolicyAction.AUTO_APPROVE.value,
+            PolicyAction.BLOCK.value,
+        )
+    assert _approvals(harness) == []
+    assert _arm_frames_for(harness, [out.request_id]) == []
+    assert _policy_changes(harness) == [_never_block_change(pressed)]
+
+
+def test_a_queued_duplicate_waits_on_an_unaudited_never_while_other_tools_arm() -> None:
+    _run(_queued_duplicate_waits_on_unaudited_never())
+
+
+async def _queued_duplicate_waits_on_unaudited_never() -> None:
+    """A retry queued behind the pressed request must not arm either.
+
+    It is held where it stands while requests for other tools arm past it,
+    and the landed block refuses it even while another request is armed.
+    """
+    probe = _never_audit_probe(actions=("escalate",))
+    harness = probe.harness
+    other_body = {**AGENT_BODY, "tool_name": "file.write"}
+    async with _client(harness) as client:
+        await _startup(harness)
+        first = asyncio.create_task(_post_approval(client, harness.agent))
+        armed = await _wait_armed(harness, client)
+        dup = asyncio.create_task(_post_approval(client, harness.agent))
+        await _wait_for(lambda: len(_queued_ids(harness)) == 1, steps=2000)
+        [dup_id] = _queued_ids(harness)
+        other = asyncio.create_task(_post_approval(client, harness.agent, other_body))
+        await _wait_for(lambda: len(_queued_ids(harness)) == 2, steps=2000)
+
+        probe.failing["on"] = True
+        await _human_deny(harness, str(armed["request_id"]), which="never")
+        first_out = (await asyncio.wait_for(first, timeout=5)).json()
+        assert first_out["decided_by"] == DecidedBy.HUMAN
+        await _release_buttons(harness)
+        next_armed = await _wait_armed(harness, client)
+        assert next_armed["tool_name"] == "file.write"
+        assert _queued_ids(harness) == [dup_id]
+        assert not dup.done()
+        assert _arm_frames_for(harness, [dup_id]) == []
+
+        probe.failing["on"] = False
+        await _keep_link_and_pump(harness, POLICY_WRITE_RETRY_S)
+        dup_out = (await asyncio.wait_for(dup, timeout=5)).json()
+        assert (dup_out["verdict"], dup_out["decided_by"]) == (
+            Verdict.DENIED,
+            DecidedBy.POLICY,
+        )
+        assert harness.broker.armed_id == next_armed["request_id"]
+        await _human_approve(harness, str(next_armed["request_id"]))
+        other_out = (await asyncio.wait_for(other, timeout=5)).json()
+
+    assert (other_out["verdict"], other_out["decided_by"]) == (
+        Verdict.APPROVED,
+        DecidedBy.HUMAN,
+    )
+    assert _arm_frames_for(harness, [dup_id]) == []
+    assert _approvals(harness) == [next_armed["request_id"]]
+    assert [rule.action for rule in probe.written] == [PolicyAction.BLOCK]
+
+
+def test_a_stored_policy_edit_cancels_that_patterns_unaudited_never() -> None:
+    _run(_stored_edit_cancels_unaudited_never())
+
+
+async def _stored_edit_cancels_unaudited_never() -> None:
+    """A block retried after a newer edit to its pattern overwrote that edit.
+
+    Only a stored edit to the same pattern cancels it: a refused edit and an
+    edit to another pattern leave it pending, still holding its requests.
+    The request it held then goes to the human under the edit, never to
+    auto-approve, and no later retry brings the block back.
+    """
+    edit_up = {"on": False}
+    edits: list[str] = []
+
+    def edit(rule: PolicyRule, updated_by: str, change: Mapping[str, object]) -> None:
+        if not edit_up["on"]:
+            raise RuntimeError("policies table unavailable")
+        edits.append(rule.tool_pattern)
+
+    probe = _never_audit_probe(on_policy_edit=edit)
+    harness = probe.harness
+    async with _client(harness) as client:
+        await _startup(harness)
+        pressed = await _never_unrecorded(probe, client)
+        await _release_buttons(harness)
+        held_task = asyncio.create_task(_post_approval(client, harness.agent))
+        await _wait_for(lambda: len(_queued_ids(harness)) == 1, steps=2000)
+        [held] = _queued_ids(harness)
+
+        refused = await _put_policy(
+            client,
+            harness,
+            "db.drop_table",
+            {"action": "escalate", "min_dial": 10, "relay_gated": False},
+        )
+        assert refused.status_code == 503
+        edit_up["on"] = True
+        other = await _put_policy(
+            client,
+            harness,
+            "db.*",
+            {"action": "escalate", "min_dial": 5, "relay_gated": False},
+        )
+        assert other.status_code == 200
+        await _keep_link_and_pump(harness, POLICY_WRITE_RETRY_S)
+        assert probe.attempts[-1] == "failed"
+        assert _queued_ids(harness) == [held]
+        assert harness.broker.armed_id is None
+        tried = len(probe.attempts)
+
+        stored = await _put_policy(
+            client,
+            harness,
+            "db.drop_table",
+            {"action": "escalate", "min_dial": 10, "relay_gated": True, "dwell_s": 9},
+        )
+        assert stored.status_code == 200
+        await _keep_link_and_pump(harness, POLICY_WRITE_RETRY_S)
+        armed = await _wait_armed(harness, client)
+        assert armed["request_id"] == held
+        assert armed["relay_gated"] is True
+        probe.failing["on"] = False
+        for _ in range(3):
+            await _keep_link_and_pump(harness, POLICY_WRITE_RETRY_S)
+        assert len(probe.attempts) == tried, "a cancelled block was retried"
+        await _human_deny(harness, held)
+        held_out = (await asyncio.wait_for(held_task, timeout=5)).json()
+
+    assert (held_out["verdict"], held_out["decided_by"]) == (
+        Verdict.DENIED,
+        DecidedBy.HUMAN,
+    )
+    assert edits == ["db.*", "db.drop_table"]
+    assert probe.written == []
+    assert [
+        (request_id, cast(dict[str, object], payload)["tool_pattern"])
+        for request_id, payload in _policy_changes(harness)
+    ] == [(None, "db.*"), (None, "db.drop_table")]
+    assert pressed not in [request_id for request_id, _ in _policy_changes(harness)]
+    rows = {
+        row["tool_pattern"]: (row["action"], row["relay_gated"])
+        for row in harness.broker.policies_payload()["policies"]
+    }
+    assert rows == {
+        "db.*": (PolicyAction.ESCALATE, False),
+        "db.drop_table": (PolicyAction.ESCALATE, True),
+    }
+    assert _approvals(harness) == []
