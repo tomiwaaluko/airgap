@@ -13,6 +13,8 @@ from airgap.protocol import Ack, TickEvent, decode
 _MAX_FRAME_LENGTH = 200
 _ACK_TIMEOUT_SECONDS = 0.1
 _ACKS_PLACED = 64
+_FIRST_COMMAND_ID = 1
+_LAST_COMMAND_ID = 65535
 
 
 class AckTimeout(TimeoutError):
@@ -36,30 +38,37 @@ class Transport(Protocol):
 
     def lines_before_ack(self, command_id: int) -> int | None: ...
 
-    def acks_arrived(self) -> int: ...
-
-    def ack_ids_after(self, arrived: int) -> list[int]: ...
+    def take_acks(self) -> dict[int, int]: ...
 
     def close(self) -> None: ...
 
 
 class _AckPlaces:
-    """Where each recent ack fell among the device's other lines.
+    """Where each recent ack fell among the device's other lines, and every id.
 
     The device's line is FIFO, so the non-ack lines that arrived ahead of an
     ack are exactly the ones the device sent ahead of it. Anyone counting the
     same lines as they are read can then tell whether an event came before or
-    after an ack without trusting either clock. Only recent acks are kept: a
-    caller asks right after its own write returns, so an old one is never
-    wanted, and one evicted reads as unknown, which proves nothing. Every ack
-    is counted, though, whatever its id and whether or not a write took it,
-    so the ids of the recent ones can be listed by how many came before.
+    after an ack without trusting either clock. Only recent acks are placed:
+    a caller asks right after its own write returns, so an old one is never
+    wanted, and one evicted reads as unknown, which proves nothing. Evicting
+    a write's own ack takes 64 more in the very read that brought it, and
+    leaves only that write unplaced.
+
+    Every ack is also counted under its id until it is taken, however many
+    arrive in between, because one dropped there leaves its frame owed for
+    good. Settling needs only how many came back under each id, not their
+    order, so a count per id is all that is kept. An id outside the 16-bit
+    command space names no frame (spec/01: ids wrap at 65535 back to 1), so
+    it is not kept, which bounds the counts at 65535 entries however many
+    lines arrive. `acks` counts every ack line, whatever its id.
     """
 
     def __init__(self) -> None:
         self.lines = 0
         self.acks = 0
         self._acks: deque[tuple[int, int]] = deque(maxlen=_ACKS_PLACED)
+        self._untaken: dict[int, int] = {}
 
     def line(self) -> None:
         self.lines += 1
@@ -67,6 +76,8 @@ class _AckPlaces:
     def ack(self, command_id: int) -> None:
         self.acks += 1
         self._acks.append((command_id, self.lines))
+        if _FIRST_COMMAND_ID <= command_id <= _LAST_COMMAND_ID:
+            self._untaken[command_id] = self._untaken.get(command_id, 0) + 1
 
     def lines_before(self, command_id: int) -> int | None:
         for acked, lines in reversed(self._acks):
@@ -74,11 +85,9 @@ class _AckPlaces:
                 return lines
         return None
 
-    def ids_after(self, arrived: int) -> list[int]:
-        newer = self.acks - arrived
-        if newer <= 0:
-            return []
-        return [command_id for command_id, _ in list(self._acks)[-newer:]]
+    def take(self) -> dict[int, int]:
+        taken, self._untaken = self._untaken, {}
+        return taken
 
 
 class _SerialPort(Protocol):
@@ -209,23 +218,25 @@ class SerialTransport:
         return self._ack_places.lines_before(command_id)
 
     def acks_arrived(self) -> int:
-        """Ack lines taken off the port so far, whether a write took them or not.
+        """Ack lines taken off the port so far, whatever their ids, taken or not.
 
-        The device acks every frame once, so a caller counting its own writes
-        can tell whether any ack is still owed, whatever ids the acks carry.
+        A count cannot say which frames were answered, because acks are
+        matched on id alone; `take_acks` says under which ids they came.
         Like `newest_tick_t`, this reads nothing from the port.
         """
         return self._ack_places.acks
 
-    def ack_ids_after(self, arrived: int) -> list[int]:
-        """Ids of the acks taken off the port after the first `arrived`, in order.
+    def take_acks(self) -> dict[int, int]:
+        """How many acks came back under each id since the last call, then forget.
 
-        Acks are matched on id alone, so a count cannot say which frames have
-        been answered; a caller that must know reads the ids here. Only
-        recent ones are kept, and one evicted is simply missing, which can
-        only leave a frame looking unanswered. This reads nothing either.
+        Acks are matched on id alone, so a caller that must know which frames
+        were answered reads the ids here, whether a write took them or not.
+        None is dropped before it is taken, however many arrive at once; one
+        under an id no frame can carry is never listed. Each is handed over
+        once, so the one caller that settles acks must be the only one to
+        call this. It reads nothing from the port either.
         """
-        return self._ack_places.ids_after(arrived)
+        return self._ack_places.take()
 
     def close(self) -> None:
         self._closed = True
@@ -312,8 +323,8 @@ class MockTransport:
         """A scripted ack arrives when consumed, matched to a write or not."""
         return self._ack_places.acks
 
-    def ack_ids_after(self, arrived: int) -> list[int]:
-        return self._ack_places.ids_after(arrived)
+    def take_acks(self) -> dict[int, int]:
+        return self._ack_places.take()
 
     def close(self) -> None:
         self._closed = True
