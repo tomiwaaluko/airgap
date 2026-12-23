@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections import deque
-from collections.abc import AsyncIterator
+from collections import Counter, deque
+from collections.abc import AsyncIterator, Callable
+from contextlib import suppress
+from itertools import pairwise
 
 import pytest
+from hypothesis import HealthCheck, example, given, settings
+from hypothesis import strategies as st
 from test_supervisor import (
     AutoAckTransport,
     Clock,
@@ -22,17 +26,30 @@ from test_supervisor import (
 from airgap.protocol import (
     Ack,
     ArmCommand,
+    BootEvent,
     ButtonEvent,
+    DisarmCommand,
+    FlagCommand,
+    IdAllocator,
+    LcdCommand,
     LeaseExpiredEvent,
     LedCommand,
     RelayCommand,
     RelayRenewCommand,
     TickEvent,
+    ToneCommand,
     decode,
 )
 from airgap.supervisor import Supervisor, SupervisorRejection
-from airgap.transport import AckTimeout
-from airgap.vocab import AckErrorCode, AuditEvent, DecidedBy, LedState, Verdict
+from airgap.transport import AckTimeout, SerialTransport
+from airgap.vocab import (
+    AckErrorCode,
+    AuditEvent,
+    DecidedBy,
+    LedState,
+    TonePattern,
+    Verdict,
+)
 
 RID = "a91f3c2e"
 OTHER = "deadbeef"
@@ -1426,7 +1443,7 @@ class _PacedRig(_WireRig):
         self.clock.t = ms / 1000
 
 
-def _refused(rig: _WireRig | _FifoRig) -> None:
+def _refused(rig: _WireRig | _FifoRig | _LineRig) -> None:
     assert rig.resolves == []
     assert rig.closes() == []
     assert rig.recorded(AuditEvent.BUTTON) == []
@@ -1717,6 +1734,7 @@ class _FifoLink:
         self.late_acks = 0
         self.answered: list[int] = []
         self._ack_ids: list[int] = []
+        self._acks_taken = 0
         self._scheduled: list[tuple[int, bytes]] = []
         self._in_flight: deque[tuple[int, bytes]] = deque()
         self._last_arrival_ms = 0
@@ -1774,11 +1792,10 @@ class _FifoLink:
     def lines_before_ack(self, command_id: int) -> int | None:
         return self._places.get(command_id)
 
-    def acks_arrived(self) -> int:
-        return len(self._ack_ids)
-
-    def ack_ids_after(self, arrived: int) -> list[int]:
-        return self._ack_ids[arrived:]
+    def take_acks(self) -> dict[int, int]:
+        taken = Counter(self._ack_ids[self._acks_taken :])
+        self._acks_taken = len(self._ack_ids)
+        return dict(taken)
 
     def close(self) -> None:
         return None
@@ -2187,7 +2204,7 @@ def test_a_ping_whose_ack_came_late_never_vouches_even_ahead_of_the_press() -> N
 class _PlacingTransport(AutoAckTransport):
     """Acks in time, placing each ack after every line the test has fed.
 
-    An id in `late` has its next ack miss the deadline instead.
+    An id in `late` has its next ack miss the deadline and land after it.
     """
 
     def __init__(self) -> None:
@@ -2200,6 +2217,7 @@ class _PlacingTransport(AutoAckTransport):
         if command_id in self.late:
             self.late.discard(command_id)
             self.writes.append(frame)
+            self.acked.append(command_id)
             raise AckTimeout(f"command {command_id} was not acknowledged")
         return await super().write(frame)
 
@@ -2222,11 +2240,13 @@ def test_a_ping_under_an_id_whose_ack_was_once_late_never_vouches(
 ) -> None:
     """Acks are matched on id alone, so a late one may answer a later frame.
 
-    An earlier command timed out under the id the first ping then takes. Its
-    ack could still be on its way and be taken for the ping's, placing a ping
-    written now ahead of a press sent long before. The arm is 40 s old, so
-    the ping is the only thing that could vouch, from the LED frame written
-    just before it.
+    An earlier command timed out under the id the first ping then takes. An
+    ack under that id could still be on its way and be taken for the ping's,
+    placing a ping written now ahead of a press sent long before. That
+    command's own ack lands late, so nothing is owed when the ping is written
+    and only the late id stops it vouching. The arm is 40 s old, so the ping
+    is the only thing that could vouch, from the LED frame written just
+    before it.
     """
     ping_id = _first_ping_id()
 
@@ -2374,18 +2394,20 @@ def test_pings_vouch_again_once_every_late_ack_has_landed(relay_gated: bool) -> 
 
 @pytest.mark.parametrize(
     ("pressed_at_ms", "judged_after_ms", "honoured"),
-    [(10_050, 0, True), (_PRESS_AT_MS, 28_000, False)],
+    [(10_050, 0, True), (_PRESS_AT_MS, 28_000, True), (_PRESS_AT_MS, 30_000, False)],
 )
-def test_a_ping_ack_that_never_lands_leaves_only_the_arm_to_vouch(
+def test_a_ping_ack_that_never_lands_still_lets_later_pings_vouch(
     pressed_at_ms: int, judged_after_ms: int, honoured: bool
 ) -> None:
     """The device never answers the pings of the first second, then is prompt.
 
     The host cannot tell a lost ack from one still on its way, and one on
-    its way could yet pass for a later ping's, so no later ping vouches. That
-    is no fault: nothing enters the safe state. A press 10 s after the arm is
-    vouched for by the arm. A watched press 28 s old, 40 s after the arm, has
-    nothing to show it under 30 s and is refused.
+    its way could yet pass for a later ping's, so those pings stay owed for
+    good. Refusing every later press more than 30 s after the arm for that is
+    not acceptable: each later ping vouches from one frame further back for
+    each one owed. That is no fault: nothing enters the safe state. A press
+    10 s after the arm is vouched for by the arm, a watched press 28.0 s old,
+    40 s after the arm, by a ping, and one 30.0 s old is refused.
     """
 
     async def scenario() -> None:
@@ -2543,7 +2565,7 @@ def test_an_ack_left_on_the_port_before_the_supervisor_leaves_pings_vouching(
 
 @pytest.mark.parametrize(
     ("pressed_at_ms", "judged_after_ms", "honoured"),
-    [(10_050, 0, True), (_PRESS_AT_MS, 28_000, False)],
+    [(10_050, 0, True), (_PRESS_AT_MS, 28_000, True), (_PRESS_AT_MS, 30_000, False)],
 )
 def test_an_ack_back_under_an_id_nothing_awaits_leaves_its_frame_owed(
     pressed_at_ms: int, judged_after_ms: int, honoured: bool
@@ -2551,10 +2573,11 @@ def test_an_ack_back_under_an_id_nothing_awaits_leaves_its_frame_owed(
     """One late ping ack comes back rewritten to an id no frame is owed under.
 
     That line cannot be told from an extra ack arriving while the ping's own
-    is still on its way, so the ping's ack stays owed, as a lost one does,
-    and no later ping vouches. That is no fault: nothing enters the safe
-    state. The arm vouches for a press 10 s after it; a watched press 28 s
-    old, 40 s after the arm, has nothing to show it under 30 s.
+    is still on its way, so the ping's ack stays owed for good, as a lost one
+    does, and every later ping vouches from one frame further back. That is
+    no fault: nothing enters the safe state. The arm vouches for a press 10 s
+    after it, a ping for a watched press 28.0 s old, 40 s after the arm, and
+    one 30.0 s old is refused.
     """
 
     async def scenario() -> None:
@@ -2751,5 +2774,1291 @@ def test_a_ping_after_a_stall_vouches_from_any_frame_written_just_before_it() ->
         assert rig.link.sent.index(ack) < rig.link.sent.index(press)
         assert rig.resolves == [(RID, Verdict.APPROVED, DecidedBy.HUMAN)]
         assert len(rig.closes()) == 1
+
+    _run(scenario())
+
+
+class _LinePort:
+    """The host end of a FIFO device line, shaped like a pyserial port.
+
+    It runs under the real SerialTransport. Every line the device sends
+    reaches the port `latency_ms` after it was sent and never ahead of one
+    sent before it, acks included. The device acks a frame the instant it is
+    written, unless it is deaf after a reset. While a write waits for its ack
+    the host clock runs, as it does on hardware: each look at the port moves
+    it on to the next arrival inside the 100 ms deadline, or to the deadline.
+    The ack of each next ping can be lost, sent twice, or arrive under
+    another id, any frame's ack can be lost, and a line the device never sent
+    can land ahead of lines still in transit, or the instant a given frame
+    is written. Everything in transit can be released at once, in order, as
+    an adapter that stalled delivers its buffer. Each write the port saw
+    answered inside its deadline, by whatever line, is listed in `answered`.
+    """
+
+    def __init__(self, clock: Clock) -> None:
+        self.clock = clock
+        self.is_open = True
+        self.latency_ms = 0
+        self.writes: list[tuple[int, dict[str, object]]] = []
+        self.ping_acks: deque[tuple[int, ...]] = deque()
+        self.lost: set[int] = set()
+        self.extra_on_write: dict[int, int] = {}
+        self.answered: list[int] = []
+        self.events_arrived = 0
+        self._in_flight: deque[tuple[int, bytes]] = deque()
+        self._buffer = bytearray()
+        self._awaiting: tuple[int, int] | None = None
+        self._last_arrival_ms = 0
+        self._deaf_until_ms = -1
+
+    @property
+    def now_ms(self) -> int:
+        return round(self.clock.t * 1000)
+
+    def send(self, line: bytes, *, at_ms: int | None = None) -> bytes:
+        sent_ms = self.now_ms if at_ms is None else at_ms
+        arrival_ms = max(sent_ms + self.latency_ms, self._last_arrival_ms)
+        self._last_arrival_ms = arrival_ms
+        self._in_flight.append((arrival_ms, line))
+        return line
+
+    def inject(self, line: bytes, *, at_ms: int) -> None:
+        """Land a line the device never sent, ahead of lines still in transit."""
+        index = sum(1 for arrival_ms, _ in self._in_flight if arrival_ms <= at_ms)
+        self._in_flight.insert(index, (at_ms, line))
+
+    def flush(self) -> int:
+        """Land every line in transit now, in order; return how many are acks."""
+        self._in_flight = deque(
+            (min(arrival_ms, self.now_ms), line) for arrival_ms, line in self._in_flight
+        )
+        self._last_arrival_ms = min(self._last_arrival_ms, self.now_ms)
+        return sum(1 for _, line in self._in_flight if isinstance(decode(line), Ack))
+
+    def reset(self, *, deaf_ms: int) -> int:
+        """The device restarts now, hears nothing for `deaf_ms`, then boots."""
+        boot_ms = self.now_ms + deaf_ms
+        self._deaf_until_ms = boot_ms
+        self.send(_BOOT_LINE, at_ms=boot_ms)
+        return boot_ms
+
+    def write(self, data: bytes) -> int:
+        payload = json.loads(data.decode("ascii"))
+        command_id = int(payload["id"])
+        self.writes.append((self.now_ms, payload))
+        self._awaiting = (command_id, self.now_ms + _ACK_DEADLINE_MS)
+        if command_id in self.extra_on_write:
+            extra_id = self.extra_on_write.pop(command_id)
+            self.inject(_ack_line(extra_id), at_ms=self.now_ms)
+        if self.now_ms < self._deaf_until_ms:
+            return len(data)
+        if command_id in self.lost:
+            self.lost.discard(command_id)
+            return len(data)
+        offsets: tuple[int, ...] = (0,)
+        if payload["cmd"] == "ping" and self.ping_acks:
+            offsets = self.ping_acks.popleft()
+        for offset in offsets:
+            self.send(_ack_line(command_id + offset))
+        return len(data)
+
+    @property
+    def in_waiting(self) -> int:
+        if self._awaiting is not None and self._holds_awaited_ack():
+            self.answered.append(self._awaiting[0])
+            self._awaiting = None
+        timed_out = False
+        if self._awaiting is not None:
+            deadline_ms = self._awaiting[1]
+            next_ms = self._in_flight[0][0] if self._in_flight else deadline_ms
+            if next_ms >= deadline_ms:
+                next_ms = deadline_ms
+                timed_out = True
+            self.clock.t = max(self.clock.t, next_ms / 1000)
+        while self._in_flight and self._in_flight[0][0] <= self.now_ms:
+            _, line = self._in_flight.popleft()
+            if not isinstance(decode(line), Ack):
+                self.events_arrived += 1
+            self._buffer += line
+        if self._awaiting is not None and self._holds_awaited_ack():
+            self.answered.append(self._awaiting[0])
+            self._awaiting = None
+        elif timed_out:
+            self._awaiting = None
+        return len(self._buffer)
+
+    def read(self, size: int = 1) -> bytes:
+        chunk = bytes(self._buffer[:size])
+        del self._buffer[:size]
+        return chunk
+
+    def close(self) -> None:
+        self.is_open = False
+
+    def _holds_awaited_ack(self) -> bool:
+        assert self._awaiting is not None
+        for line in bytes(self._buffer).splitlines(keepends=True):
+            decoded = decode(line)
+            if isinstance(decoded, Ack) and decoded.id == self._awaiting[0]:
+                return True
+        return False
+
+
+class _LineRig:
+    """A host loop and a device on a `_LinePort`, under the real SerialTransport.
+
+    Host time is in whole milliseconds and the host looks every 50 ms, as the
+    production loop does; a look on a tick's millisecond goes first. The
+    device ticks each second with `t = 100 + ms`. After a reset it is silent
+    until it boots and ticks a second later, on a clock that starts there. A
+    write may move the host clock on by up to its deadline, so a step never
+    takes it back. A boot line read off the wire is answered as the broker
+    answers one: the armed request is disarmed. Lines wait on the host
+    unless a step drains them. `audit_hook` sees each audit event as it is
+    recorded, so a test can make writing one take host time.
+    """
+
+    def __init__(self) -> None:
+        self.clock = Clock()
+        self.port = _LinePort(self.clock)
+        self.transport = SerialTransport(
+            "COM_TEST", serial_factory=lambda **_: self.port
+        )
+        self.resolves: list[tuple[str, str, str]] = []
+        self.released: list[tuple[str, str]] = []
+        self.audits: list[tuple[str, str | None, object]] = []
+        self.supervisor = Supervisor(
+            self.transport,
+            clock=self.clock,
+            on_resolve=lambda request_id, verdict, decided_by: self.resolves.append(
+                (request_id, verdict, decided_by)
+            ),
+            on_resolve_pending=lambda request_id, verdict: self.released.append(
+                (request_id, verdict)
+            ),
+            on_audit=self._audited,
+        )
+        self.audit_hook: Callable[[str], None] | None = None
+        self.now_ms = 0
+        self.request = RID
+        self.boots = 0
+        self._ids = IdAllocator()
+        self._lines = self.transport.read_lines()
+        self._fed = 0
+        self._boot_ms: int | None = None
+        self._ticks_from_ms = 1000
+
+    async def start(self, *, relay_gated: bool) -> None:
+        self.port.send(tick_line(100))
+        await self.drain_rest()
+        await self.arm(RID, relay_gated=relay_gated)
+
+    async def arm(self, request: str, *, relay_gated: bool) -> None:
+        self.request = request
+        self.supervisor.arm(request, relay_gated=relay_gated)
+        await self.supervisor.send(ArmCommand(id=self._ids.next(), req=request))
+        self.supervisor.track_pending(request)
+
+    async def send_led(self, *, lost: bool = False) -> None:
+        led = LedCommand(id=self._ids.next(), state=LedState.AMBER)
+        if lost:
+            self.port.lost.add(led.id)
+        await self.supervisor.send(led)
+
+    def reset(self, *, deaf_ms: int) -> None:
+        self._boot_ms = self.port.reset(deaf_ms=deaf_ms)
+        self._ticks_from_ms = self._boot_ms + 1000
+
+    async def run_to(self, until_ms: int, *, drain: bool, looks: bool = True) -> None:
+        while True:
+            look = (self.now_ms // 50 + 1) * 50 if looks else until_ms + 1
+            tick = self._next_tick_after(self.now_ms)
+            step = min(look, tick)
+            if step > until_ms:
+                break
+            self.at(step)
+            if step == look:
+                await self.supervisor.check_watchdog()
+            if step == tick:
+                line = tick_line(self._device_t(step), armed=True)
+                self.port.send(line, at_ms=step)
+            if drain:
+                await self.drain_rest()
+        self.at(until_ms)
+
+    async def run_to_ping(self, after_ms: int) -> int:
+        """Drain look by look until a ping is written at or after `after_ms`."""
+        await self.run_to(after_ms - 1, drain=True)
+        written = len(self.pings())
+        while len(self.pings()) == written:
+            await self.run_to((self.now_ms // 50 + 1) * 50, drain=True)
+        return self.ping_times()[-1]
+
+    def at(self, ms: int) -> None:
+        self.now_ms = ms
+        self.clock.t = max(self.clock.t, ms / 1000)
+
+    def press_now(self, *, stamped_ahead_ms: int = 0) -> bytes:
+        """The press goes out at the host clock, which a write may have moved on.
+
+        Its `t` can be stamped ahead of the device clock, as a corrupted frame's.
+        """
+        self.now_ms = max(self.now_ms, self.port.now_ms)
+        t = self._device_t(self.now_ms) + stamped_ahead_ms
+        return self.port.send(_press_line(t, req=self.request))
+
+    async def drain_rest(self) -> None:
+        self.transport.poll_ticks()
+        while self._fed < self.port.events_arrived:
+            await self._feed(await anext(self._lines))
+
+    async def drain_through(self, wanted: bytes) -> None:
+        self.transport.poll_ticks()
+        while True:
+            assert self._fed < self.port.events_arrived, "the line has not arrived"
+            line = await anext(self._lines)
+            await self._feed(line)
+            if line == wanted:
+                return
+
+    def pings(self) -> list[int]:
+        return [int(str(p["id"])) for _, p in self.port.writes if p["cmd"] == "ping"]
+
+    def ping_times(self) -> list[int]:
+        return [ms for ms, p in self.port.writes if p["cmd"] == "ping"]
+
+    def closes(self) -> list[dict[str, object]]:
+        return [
+            payload
+            for _, payload in self.port.writes
+            if payload["cmd"] == "relay" and payload["closed"] is True
+        ]
+
+    def recorded(self, event: AuditEvent) -> list[object]:
+        return [payload for name, _, payload in self.audits if name == event]
+
+    def _audited(self, event: str, request_id: str | None, payload: object) -> None:
+        self.audits.append((event, request_id, payload))
+        if self.audit_hook is not None:
+            self.audit_hook(event)
+
+    async def _feed(self, line: bytes) -> None:
+        self._fed += 1
+        await self.supervisor.feed_line(line)
+        if isinstance(decode(line), BootEvent):
+            self.boots += 1
+            self.supervisor.disarm()
+            with suppress(SupervisorRejection):
+                await self.supervisor.send(DisarmCommand(id=self._ids.next()))
+
+    def _device_t(self, ms: int) -> int:
+        return 100 + ms if self._boot_ms is None else 12 + ms - self._boot_ms
+
+    def _next_tick_after(self, ms: int) -> int:
+        start = self._ticks_from_ms
+        if ms < start:
+            return start
+        return start + ((ms - start) // 1000 + 1) * 1000
+
+
+@pytest.fixture
+def _ack_deadline_in_host_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`_LinePort` keeps the 100 ms deadline in host time; real waits stay short."""
+    monkeypatch.setattr("airgap.transport._ACK_TIMEOUT_SECONDS", 0.02)
+
+
+def _assert_outcome(
+    rig: _LineRig, request: str, *, honoured: bool, relay_gated: bool
+) -> None:
+    if honoured:
+        assert rig.resolves == [(request, Verdict.APPROVED, DecidedBy.HUMAN)]
+        assert len(rig.closes()) == (1 if relay_gated else 0)
+    else:
+        _refused(rig)
+    assert rig.supervisor.healthy is True
+    assert rig.recorded(AuditEvent.SAFE_STATE) == []
+
+
+async def _one_ack_fault(rig: _LineRig, fault: str) -> None:
+    """One fault a second after the arm, on an otherwise prompt local link."""
+    await rig.run_to(1_000, drain=True)
+    if fault == "lost_ping_ack":
+        rig.port.ping_acks.append(())
+    elif fault == "ping_ack_under_an_unowed_id":
+        rig.port.ping_acks.append((-60,))
+    elif fault == "ping_ack_rewritten_to_later_ping":
+        rig.port.latency_ms = 150
+        rig.port.ping_acks.append((1,))
+        await rig.run_to_ping(1_050)
+        rig.port.latency_ms = 0
+    elif fault == "ping_ack_twice":
+        rig.port.ping_acks.append((0, 0))
+    elif fault == "extra_ack_as_a_ping_is_written":
+        next_ping = rig.pings()[-1] + 1
+        rig.port.extra_on_write[next_ping] = next_ping
+    elif fault == "lost_led_ack":
+        with pytest.raises(AckTimeout):
+            await rig.send_led(lost=True)
+    else:
+        raise AssertionError(f"unknown fault: {fault}")
+    await rig.run_to(2_000, drain=True)
+
+
+@pytest.mark.usefixtures("_ack_deadline_in_host_time")
+@pytest.mark.parametrize("relay_gated", [True, False])
+@pytest.mark.parametrize("after_ping_ms", [50, 490])
+@pytest.mark.parametrize(
+    ("judged_after_ms", "honoured"), [(28_000, True), (30_000, False)]
+)
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "lost_ping_ack",
+        "ping_ack_under_an_unowed_id",
+        "ping_ack_rewritten_to_later_ping",
+        "ping_ack_twice",
+        "extra_ack_as_a_ping_is_written",
+        "lost_led_ack",
+    ],
+)
+def test_after_one_ack_fault_pings_vouch_again_without_a_restart(
+    fault: str,
+    judged_after_ms: int,
+    honoured: bool,
+    after_ping_ms: int,
+    relay_gated: bool,
+) -> None:
+    """One ack line goes wrong a second after the arm; then the link is healthy.
+
+    A lost ack, or one rewritten to an id nothing is owed under or to a
+    later ping's id, left its frame owed for good, and while anything was owed
+    no ping vouched. Every press more than 30 s after this or any later arm
+    was then refused until the broker restarted. The arm is 40 s old, so only
+    a ping can vouch: a watched press 28.0 s old, sent 50 or 490 ms after a
+    ping, approves, and one 30.0 s old is refused.
+    """
+
+    async def scenario() -> None:
+        rig = _LineRig()
+        await rig.start(relay_gated=relay_gated)
+        await _one_ack_fault(rig, fault)
+        ping_ms = await rig.run_to_ping(_PRESS_AT_MS)
+        await rig.run_to(ping_ms + after_ping_ms, drain=True)
+        press = rig.press_now()
+        await rig.run_to(rig.now_ms + judged_after_ms, drain=False)
+
+        await rig.drain_through(press)
+
+        _assert_outcome(rig, RID, honoured=honoured, relay_gated=relay_gated)
+        assert rig.released == []
+
+    _run(scenario())
+
+
+@pytest.mark.usefixtures("_ack_deadline_in_host_time")
+@pytest.mark.parametrize("relay_gated", [True, False])
+@pytest.mark.parametrize(
+    ("judged_after_ms", "honoured"), [(28_000, True), (30_000, False)]
+)
+@pytest.mark.parametrize(
+    "fault", ["lost_ping_ack", "ping_ack_under_an_unowed_id", "lost_led_ack"]
+)
+def test_after_one_ack_fault_a_later_request_also_recovers_without_a_restart(
+    fault: str,
+    judged_after_ms: int,
+    honoured: bool,
+    relay_gated: bool,
+) -> None:
+    """An ack fault during the first request must not break later requests."""
+
+    async def scenario() -> None:
+        rig = _LineRig()
+        await rig.start(relay_gated=relay_gated)
+        await _one_ack_fault(rig, fault)
+        press1 = rig.press_now()
+        await rig.drain_through(press1)
+        assert rig.resolves == [(RID, Verdict.APPROVED, DecidedBy.HUMAN)]
+        rig.resolves.clear()
+        rig.audits.clear()
+        closes_before = len(rig.closes())
+        rig.supervisor.disarm()
+        await rig.run_to(rig.now_ms + 3_000, drain=True)
+
+        await rig.arm(OTHER, relay_gated=relay_gated)
+        ping_ms = await rig.run_to_ping(rig.now_ms + _PRESS_AT_MS)
+        await rig.run_to(ping_ms + 490, drain=True)
+        press2 = rig.press_now()
+        await rig.run_to(rig.now_ms + judged_after_ms, drain=False)
+
+        await rig.drain_through(press2)
+
+        if honoured:
+            assert rig.resolves == [(OTHER, Verdict.APPROVED, DecidedBy.HUMAN)]
+            assert len(rig.closes()) == closes_before + (1 if relay_gated else 0)
+        else:
+            assert rig.resolves == []
+            assert len(rig.closes()) == closes_before
+            assert rig.recorded(AuditEvent.BUTTON) == []
+            assert rig.recorded(AuditEvent.RESOLVED) == []
+        assert rig.supervisor.healthy is True
+
+    _run(scenario())
+
+
+@pytest.mark.usefixtures("_ack_deadline_in_host_time")
+@pytest.mark.parametrize("relay_gated", [True, False])
+@pytest.mark.parametrize("after_ping_ms", [50, 490])
+@pytest.mark.parametrize(
+    ("judged_after_ms", "honoured"), [(28_000, True), (30_000, False)]
+)
+@pytest.mark.parametrize("deaf_ms", [100, 1_100, 1_900])
+def test_after_a_device_reset_the_next_request_s_pings_still_vouch(
+    deaf_ms: int,
+    judged_after_ms: int,
+    honoured: bool,
+    after_ping_ms: int,
+    relay_gated: bool,
+) -> None:
+    """The device restarts mid-request and is deaf a while.
+
+    No frame written while it was deaf is ever answered (up to 4 pings timed
+    out at 1900 ms without tripping the 3 s tick-starvation watchdog). Its
+    boot line disarms the request, as the broker does, and the next request
+    arms on a healthy link. That arm is 40 s old when the press comes, so
+    only a ping can vouch: a watched press 28.0 s old approves and one
+    30.0 s old is refused, without a restart.
+    """
+
+    async def scenario() -> None:
+        rig = _LineRig()
+        await rig.start(relay_gated=relay_gated)
+        if deaf_ms < 1_500:
+            ping_ms = await rig.run_to_ping(5_000)
+            await rig.run_to(ping_ms + 480, drain=True)
+        else:
+            await rig.run_to(5_010, drain=True)
+        rig.reset(deaf_ms=deaf_ms)
+        await rig.run_to(rig.now_ms + deaf_ms + 3_000, drain=True)
+        assert rig.boots == 1
+        assert len(rig.port.answered) < len(rig.port.writes)
+        await rig.arm(OTHER, relay_gated=relay_gated)
+        ping_ms = await rig.run_to_ping(rig.now_ms + _PRESS_AT_MS)
+        await rig.run_to(ping_ms + after_ping_ms, drain=True)
+        press = rig.press_now()
+        await rig.run_to(rig.now_ms + judged_after_ms, drain=False)
+
+        await rig.drain_through(press)
+
+        _assert_outcome(rig, OTHER, honoured=honoured, relay_gated=relay_gated)
+
+    _run(scenario())
+
+
+async def _look_at(rig: _LineRig, ms: int) -> None:
+    """Tick through to `ms` with no look on the way, then look once."""
+    await rig.run_to(ms - 1, drain=False, looks=False)
+    rig.at(ms)
+    await rig.supervisor.check_watchdog()
+
+
+@pytest.mark.usefixtures("_ack_deadline_in_host_time")
+@pytest.mark.parametrize("relay_gated", [True, False])
+def test_no_later_ack_excuses_an_owed_frame_so_a_rewrite_and_an_extra_date_nothing(
+    relay_gated: bool,
+) -> None:
+    """One rewrite and one extra line, on a line that starts to lag at ping P1.
+
+    P1's ack lags 1,050 ms and is rewritten in transit to P3's id; the press,
+    sent 200 ms after P1, and every line after it lag 1,400 ms. So P1's ack
+    lands inside P3's wait and is taken as P3's, while the press and P2's ack
+    are still in transit. One extra line under the id of the next ping
+    written after P3 lands the instant that ping is written. A later ack
+    taken as proof that P1 and P2 were lost, and so excusing them, left
+    nothing owed, and that ping vouched from P3, written 840 ms after the
+    press: a press judged 30.0 s after it was sent looked 29.2 s old. P3
+    itself, had owed frames been ignored, vouched from P2, 320 ms after the
+    press. P1 and P2 stay owed, so neither ping vouches from later than P1.
+    """
+
+    async def scenario() -> None:
+        rig = _LineRig()
+        await rig.start(relay_gated=relay_gated)
+        p0_ms = await rig.run_to_ping(_PRESS_AT_MS - 2_000)
+        p1 = rig.pings()[-1] + 1
+        rig.port.latency_ms = 1_050
+        rig.port.ping_acks.append((2,))
+        p1_ms = p0_ms + 520
+        await _look_at(rig, p1_ms)
+        assert rig.pings()[-1] == p1
+        rig.port.latency_ms = 1_400
+        await rig.run_to(p1_ms + 200, drain=False, looks=False)
+        press = rig.press_now()
+        sent_ms = rig.now_ms
+        await _look_at(rig, p1_ms + 520)
+        await _look_at(rig, p1_ms + 1_040)
+        assert p1 + 2 in rig.port.answered
+        extra = rig.pings()[-1] + 1
+        rig.port.extra_on_write[extra] = extra
+        await _look_at(rig, p1_ms + 1_560)
+        assert extra in rig.port.answered
+        rig.port.latency_ms = 0
+        await rig.run_to(sent_ms + 30_000, drain=False)
+
+        await rig.drain_through(press)
+
+        assert p1 not in rig.port.answered
+        assert p1 + 1 not in rig.port.answered
+        _refused(rig)
+        assert rig.supervisor.healthy is True
+        assert rig.released == []
+
+    _run(scenario())
+
+
+async def _lag_line_port(rig: _LineRig, latency_ms: int) -> None:
+    """Ramp `_LinePort.latency_ms` in <=1 s steps so ticks never starve."""
+    await rig.run_to(2_000, drain=True)
+    while rig.port.latency_ms < latency_ms:
+        rig.port.latency_ms = min(rig.port.latency_ms + 1_000, latency_ms)
+        await rig.run_to(rig.now_ms + 1_000, drain=True)
+
+
+@pytest.mark.usefixtures("_ack_deadline_in_host_time")
+@pytest.mark.parametrize("relay_gated", [True, False])
+@pytest.mark.parametrize("fault", ["lost", "rewritten", "extra"])
+def test_lagging_70_s_fifo_line_with_single_fault_refuses_stale_and_recovers(
+    fault: str, relay_gated: bool
+) -> None:
+    """A 70 s lagging FIFO line combined with a single fault stays closed, then heals.
+
+    A press sent at the start of the 70 s lag is held in flight for 70 s while
+    up to ~140 pings time out and their real acks slowly drain. Even with a
+    lost, rewritten, or extra ack line, the 70 s old press is refused. Once
+    lag returns to 0 and the link settles, a fresh request approves at 28.0 s.
+    """
+
+    async def scenario() -> None:
+        rig = _LineRig()
+        await rig.start(relay_gated=relay_gated)
+        if fault == "lost":
+            rig.port.ping_acks.append(())
+        elif fault == "rewritten":
+            rig.port.ping_acks.append((1,))
+        elif fault == "extra":
+            next_ping = 60000
+            rig.port.extra_on_write[next_ping] = next_ping
+        await _lag_line_port(rig, 70_000)
+        stale_press = rig.press_now()
+        await rig.run_to(rig.now_ms + 71_000, drain=False)
+
+        await rig.drain_through(stale_press)
+
+        _refused(rig)
+        assert rig.supervisor.healthy is True
+
+        rig.supervisor.disarm()
+        rig.port.latency_ms = 0
+        await rig.run_to(rig.now_ms + 72_000, drain=True)
+        await rig.arm(OTHER, relay_gated=relay_gated)
+        ping_ms = await rig.run_to_ping(rig.now_ms + _PRESS_AT_MS)
+        await rig.run_to(ping_ms + 490, drain=True)
+        fresh_press = rig.press_now()
+        await rig.run_to(rig.now_ms + 28_000, drain=False)
+
+        await rig.drain_through(fresh_press)
+
+        _assert_outcome(rig, OTHER, honoured=True, relay_gated=relay_gated)
+
+    _run(scenario())
+
+
+_FAULT_PAIRS = [
+    ("lost", "rewritten"),
+    ("lost", "extra"),
+    ("lost", "duplicated"),
+    ("lost", "reset"),
+    ("rewritten", "extra"),
+    ("rewritten", "duplicated"),
+    ("rewritten", "reset"),
+    ("extra", "duplicated"),
+    ("extra", "reset"),
+    ("duplicated", "reset"),
+]
+
+
+async def _apply_pair_fault(
+    rig: _LineRig,
+    fault: str,
+    *,
+    relay_gated: bool,
+    lag_for_attack: bool,
+) -> None:
+    if fault == "lost":
+        if lag_for_attack:
+            rig.port.ping_acks.append(())
+        else:
+            with pytest.raises(AckTimeout):
+                await rig.send_led(lost=True)
+        return
+    if fault == "rewritten":
+        if lag_for_attack:
+            rig.port.latency_ms = 1_050
+            rig.port.ping_acks.append((2,))
+        else:
+            rig.port.ping_acks.append((-60,))
+        return
+    if fault == "extra":
+        target = rig.pings()[-1] + 1 if rig.pings() else 60000
+        rig.port.extra_on_write[target] = target
+        return
+    if fault == "duplicated":
+        rig.port.ping_acks.append((0, 0))
+        return
+    if fault == "reset":
+        rig.reset(deaf_ms=500)
+        await rig.run_to(rig.now_ms + 1_600, drain=True)
+        assert rig.boots >= 1
+        await rig.arm(OTHER, relay_gated=relay_gated)
+        return
+    raise AssertionError(f"unknown fault: {fault}")
+
+
+@pytest.mark.usefixtures("_ack_deadline_in_host_time")
+@pytest.mark.parametrize("relay_gated", [True, False])
+@pytest.mark.parametrize(("first", "second"), _FAULT_PAIRS)
+def test_pairs_of_different_single_faults_refuse_at_30_s_and_recover(
+    first: str, second: str, relay_gated: bool
+) -> None:
+    """Every pair of different single faults refuses >=30.0 s and recovers at 28.0 s.
+
+    None of the 10 pairs across {lost, rewritten, extra, duplicated, reset}
+    produces two or more extra ack lines under owed ids (a duplicated ack's
+    first copy satisfies the owed id so its duplicate sees 0 owed). Therefore
+    every pair stays outside the accepted gap: a 30.0 s press under lag is
+    refused, and after both faults on a healthy link a watched 28.0 s press
+    approves without a restart.
+    """
+
+    async def attack_scenario() -> None:
+        rig = _LineRig()
+        await rig.start(relay_gated=relay_gated)
+        ordered = (
+            ("reset", first if second == "reset" else second)
+            if "reset" in (first, second)
+            else (first, second)
+        )
+        if ordered[0] == "reset":
+            await rig.run_to(1_000, drain=True)
+            await _apply_pair_fault(
+                rig, "reset", relay_gated=relay_gated, lag_for_attack=False
+            )
+            p0_ms = await rig.run_to_ping(rig.now_ms + _PRESS_AT_MS - 3_000)
+            rig.port.latency_ms = 1_050
+            await _apply_pair_fault(
+                rig, ordered[1], relay_gated=relay_gated, lag_for_attack=True
+            )
+            await _look_at(rig, p0_ms + 520)
+        else:
+            p0_ms = await rig.run_to_ping(_PRESS_AT_MS - 3_000)
+            rig.port.latency_ms = 1_050
+            await _apply_pair_fault(
+                rig, ordered[0], relay_gated=relay_gated, lag_for_attack=True
+            )
+            await _look_at(rig, p0_ms + 520)
+        rig.port.latency_ms = 1_400
+        press = rig.press_now()
+        sent_ms = rig.now_ms
+        if ordered[0] != "reset":
+            await _apply_pair_fault(
+                rig, ordered[1], relay_gated=relay_gated, lag_for_attack=True
+            )
+        await _look_at(rig, rig.now_ms + 550)
+        await _look_at(rig, rig.now_ms + 550)
+        await _look_at(rig, rig.now_ms + 550)
+        assert not rig.port.ping_acks
+        assert not rig.port.extra_on_write
+        rig.port.latency_ms = 0
+        await rig.run_to(sent_ms + 30_000, drain=False)
+
+        await rig.drain_through(press)
+
+        _refused(rig)
+        assert rig.supervisor.healthy is True
+        assert rig.released == []
+
+    async def recovery_scenario() -> None:
+        rig = _LineRig()
+        await rig.start(relay_gated=relay_gated)
+        await rig.run_to(1_000, drain=True)
+        await _apply_pair_fault(
+            rig, first, relay_gated=relay_gated, lag_for_attack=False
+        )
+        await rig.run_to(rig.now_ms + 1_000, drain=True)
+        await _apply_pair_fault(
+            rig, second, relay_gated=relay_gated, lag_for_attack=False
+        )
+        expected_req = rig.request
+        await rig.run_to(rig.now_ms + 2_000, drain=True)
+        assert not rig.port.ping_acks
+        assert not rig.port.extra_on_write
+        ping_ms = await rig.run_to_ping(rig.now_ms + _PRESS_AT_MS)
+        await rig.run_to(ping_ms + 490, drain=True)
+        press = rig.press_now()
+        await rig.run_to(rig.now_ms + 28_000, drain=False)
+
+        await rig.drain_through(press)
+
+        _assert_outcome(rig, expected_req, honoured=True, relay_gated=relay_gated)
+
+    _run(attack_scenario())
+    _run(recovery_scenario())
+
+
+_ACK_FATES = st.sampled_from(
+    [(0,), (0,), (), (0, 0), (1,), (2,), (3,), (-1,), (-2,), (-60,)],
+)
+"""Per ping: prompt, lost, duplicated, or under a later, earlier, or unowed id."""
+
+
+@pytest.mark.usefixtures("_ack_deadline_in_host_time")
+@settings(
+    max_examples=60,
+    deadline=None,
+    suppress_health_check=[HealthCheck.function_scoped_fixture],
+)
+@given(
+    lead_ms=st.integers(0, 6_000),
+    latency_ms=st.one_of(
+        st.sampled_from([450, 550, 600, 1_050, 1_100, 1_400]),
+        st.integers(0, 1_500),
+    ),
+    fates=st.lists(_ACK_FATES, max_size=14),
+    extra=st.one_of(st.none(), st.tuples(st.integers(0, 13), st.integers(0, 3))),
+    press_at_ms=st.integers(8_000, 12_000),
+    late_latency_ms=st.integers(0, 1_500),
+    age_ms=st.integers(30_000, 30_900),
+    stamped_ahead_ms=st.integers(1_000, 5_000),
+    relay_gated=st.booleans(),
+)
+@example(
+    lead_ms=451,
+    latency_ms=1_050,
+    fates=[(2,)],
+    extra=None,
+    press_at_ms=8_000,
+    late_latency_ms=1_400,
+    age_ms=30_000,
+    stamped_ahead_ms=1_000,
+    relay_gated=True,
+)
+@example(
+    lead_ms=451,
+    latency_ms=1_050,
+    fates=[(2,)],
+    extra=None,
+    press_at_ms=8_000,
+    late_latency_ms=1_400,
+    age_ms=30_000,
+    stamped_ahead_ms=1_000,
+    relay_gated=False,
+)
+@example(
+    lead_ms=1,
+    latency_ms=1_050,
+    fates=[(2,)],
+    extra=None,
+    press_at_ms=10_050,
+    late_latency_ms=51,
+    age_ms=30_000,
+    stamped_ahead_ms=1_000,
+    relay_gated=True,
+)
+@example(
+    lead_ms=1,
+    latency_ms=1_050,
+    fates=[(2,)],
+    extra=None,
+    press_at_ms=10_050,
+    late_latency_ms=51,
+    age_ms=30_000,
+    stamped_ahead_ms=1_000,
+    relay_gated=False,
+)
+def test_no_fault_schedule_with_one_extra_line_approves_a_press_30_s_old(
+    lead_ms: int,
+    latency_ms: int,
+    fates: list[tuple[int, ...]],
+    extra: tuple[int, int] | None,
+    press_at_ms: int,
+    late_latency_ms: int,
+    age_ms: int,
+    stamped_ahead_ms: int,
+    relay_gated: bool,
+) -> None:
+    """Any losses, duplicates and rewrites, plus at most one extra ack line.
+
+    From `lead_ms` before the press the line lags `latency_ms`, and again
+    `late_latency_ms` from the press, never letting a line overtake another.
+    The pings written from then on have their acks lost, sent twice, or
+    rewritten in transit to the id of a ping one to three later or one to two
+    earlier, or to one nothing is owed under, as `fates` says. At most one
+    line the device never sent lands the instant one of those pings is
+    written, under its id or that of one of the three before it. The press is
+    judged 30.0 to 30.9 s after it was sent, so the arm, older still, cannot
+    vouch, and no ping may: the press is refused on both the relay-gated and
+    consent paths.
+
+    The press's `t` is stamped 1 to 5 s ahead, as a corrupted frame's may be.
+    Every tick then puts it under 30 s old, so only the bound host time and
+    the pings give can refuse it. With a true `t`, the ticks seen right after
+    the press refused it first and the ping bound was never reached. The
+    explicit examples are schedules on which a ping that ignored the frames
+    owed when it was written, or vouched from its own write, approved a
+    press 30.0 s old.
+    """
+
+    async def scenario() -> None:
+        rig = _LineRig()
+        await rig.start(relay_gated=relay_gated)
+        await rig.run_to(max(press_at_ms - lead_ms, 1_000), drain=True)
+        base = rig.pings()[-1] + 1
+        rig.port.latency_ms = latency_ms
+        rig.port.ping_acks.extend(fates)
+        if extra is not None:
+            written, back = extra
+            rig.port.extra_on_write[base + written] = base + written - back
+        await rig.run_to(press_at_ms, drain=True)
+        rig.port.latency_ms = late_latency_ms
+        press = rig.press_now(stamped_ahead_ms=stamped_ahead_ms)
+        sent_ms = rig.now_ms
+        await rig.run_to(sent_ms + 3_000, drain=False)
+        rig.port.latency_ms = 0
+        rig.port.ping_acks.clear()
+        rig.port.extra_on_write.clear()
+        await rig.run_to(sent_ms + age_ms, drain=False)
+
+        await rig.drain_through(press)
+
+        _refused(rig)
+
+    _run(scenario())
+
+
+@pytest.mark.usefixtures("_ack_deadline_in_host_time")
+@pytest.mark.parametrize("relay_gated", [True, False])
+@pytest.mark.parametrize(
+    ("judged_after_ms", "honoured"), [(28_000, True), (30_000, False)]
+)
+@pytest.mark.parametrize("lost", [1, 2, 3, 4, 5])
+def test_recovery_bound_after_lost_acks_when_arm_is_over_30_s_old(
+    lost: int, judged_after_ms: int, honoured: bool, relay_gated: bool
+) -> None:
+    """Only pings written after the loss can date the press, and they do.
+
+    The acks of `lost` LED frames written back to back 40 s after the arm
+    are lost, so those frames stay owed for the life of the Supervisor. The
+    press goes out at least 2.1 s after the last of them, 10 ms before the
+    next ping is due, so no ping from before the loss can date it under
+    30 s: only one written after the loss can. Recovery bound: pings then
+    come 1.5 s / (lost + 2) apart, at least 250 ms, so a press sent at any
+    moment is at most 1.5 s younger than the write that dates it for up to
+    four frames owed, and 1.75 s for five. A watched press 28.0 s old
+    approves and one 30.0 s old is refused.
+    """
+
+    async def scenario() -> None:
+        rig = _LineRig()
+        await rig.start(relay_gated=relay_gated)
+        await rig.run_to(_PRESS_AT_MS, drain=True)
+        fault_ms = await _lose_led_acks(rig, lost)
+        ping_ms = await rig.run_to_ping(fault_ms + 2_100)
+        gap_ms = ping_ms - rig.ping_times()[-2]
+        await rig.run_to(ping_ms + gap_ms - 10, drain=True)
+        press = rig.press_now()
+        await rig.run_to(rig.now_ms + judged_after_ms, drain=False)
+
+        await rig.drain_through(press)
+
+        _assert_outcome(rig, RID, honoured=honoured, relay_gated=relay_gated)
+        assert rig.released == []
+
+    _run(scenario())
+
+
+_SHY_MS = 38_350
+"""(_SHY_MS + 30_000) / 1000 - _SHY_MS / 1000 is 29.999999999999993 in floats."""
+
+
+async def _arm_other_at(rig: _LineRig, ms: int, *, relay_gated: bool) -> None:
+    """Disarm the first request at once, then arm a second at exactly `ms`."""
+    rig.supervisor.disarm()
+    await rig.run_to(ms - 1, drain=True)
+    rig.at(ms)
+    await rig.arm(OTHER, relay_gated=relay_gated)
+
+
+@pytest.mark.usefixtures("_ack_deadline_in_host_time")
+@pytest.mark.parametrize("relay_gated", [True, False])
+@pytest.mark.parametrize(
+    ("judged_after_ms", "honoured"),
+    [(28_000, True), (29_900, True), (30_000, False)],
+)
+def test_a_press_exactly_30_000_s_after_the_arm_that_dates_it_is_refused(
+    judged_after_ms: int, honoured: bool, relay_gated: bool
+) -> None:
+    """The arm is written at 38.35 s and the press goes out in that millisecond.
+
+    No ping is acked ahead of the press, so the arm alone dates it. Judged at
+    68.35 s it is 30.000 s old, but 68.35 - 38.35 is 29.999999999999993 in
+    floating point, which passed a `< 30.0` test. Ages of 28.0 and 29.9 s
+    still approve.
+    """
+
+    async def scenario() -> None:
+        rig = _LineRig()
+        await rig.start(relay_gated=relay_gated)
+        await _arm_other_at(rig, _SHY_MS, relay_gated=relay_gated)
+        press = rig.press_now()
+        await rig.run_to(_SHY_MS + judged_after_ms, drain=False)
+
+        await rig.drain_through(press)
+
+        _assert_outcome(rig, OTHER, honoured=honoured, relay_gated=relay_gated)
+
+    _run(scenario())
+
+
+@pytest.mark.usefixtures("_ack_deadline_in_host_time")
+@pytest.mark.parametrize("relay_gated", [True, False])
+@pytest.mark.parametrize(
+    ("judged_after_ms", "honoured"),
+    [(28_000, True), (29_900, True), (30_000, False)],
+)
+def test_a_press_exactly_30_000_s_after_the_write_a_ping_dates_it_from_is_refused(
+    judged_after_ms: int, honoured: bool, relay_gated: bool
+) -> None:
+    """An LED, then a ping, then the press, all in the millisecond at 38.35 s.
+
+    The arm is 38 s old, so only the ping can vouch, from the LED written
+    just before it. Judged at 68.35 s the press is 30.000 s old, but the
+    floating-point difference is 29.999999999999993. Ages of 28.0 and 29.9 s
+    still approve.
+    """
+
+    async def scenario() -> None:
+        rig = _LineRig()
+        await rig.start(relay_gated=relay_gated)
+        await rig.run_to(_SHY_MS - 600, drain=True)
+        await rig.run_to(_SHY_MS - 1, drain=False, looks=False)
+        rig.at(_SHY_MS)
+        await rig.send_led()
+        await rig.supervisor.check_watchdog()
+        assert rig.ping_times()[-1] == _SHY_MS
+        press = rig.press_now()
+        await rig.run_to(_SHY_MS + judged_after_ms, drain=False)
+
+        await rig.drain_through(press)
+
+        _assert_outcome(rig, RID, honoured=honoured, relay_gated=relay_gated)
+
+    _run(scenario())
+
+
+@pytest.mark.usefixtures("_ack_deadline_in_host_time")
+@pytest.mark.parametrize(
+    ("handled_for_ms", "closed"), [(29_900, True), (30_000, False)]
+)
+def test_a_close_exactly_30_000_s_after_its_press_was_handled_is_refused(
+    handled_for_ms: int, closed: bool
+) -> None:
+    """Writing the button audit row takes host time before the close goes out.
+
+    The press is handled at 38.35 s, in the arm's millisecond, and Rule 4a
+    resolves it. The close is checked again when it is sent: at 68.35 s
+    the press was handled 30.000 s before, 29.999999999999993 in floating
+    point. That close is refused, and loudly; one 29.9 s later still goes out.
+    A consent-channel press has no such second check: its verdict is minted
+    in the instant it is handled.
+    """
+
+    async def scenario() -> None:
+        rig = _LineRig()
+        await rig.start(relay_gated=True)
+        await _arm_other_at(rig, _SHY_MS, relay_gated=True)
+        press = rig.press_now()
+
+        def slow_button_audit(event: str) -> None:
+            if event == AuditEvent.BUTTON:
+                rig.at(rig.now_ms + handled_for_ms)
+
+        rig.audit_hook = slow_button_audit
+
+        await rig.drain_through(press)
+
+        assert rig.resolves == [(OTHER, Verdict.APPROVED, DecidedBy.HUMAN)]
+        if closed:
+            assert len(rig.closes()) == 1
+            assert rig.recorded(AuditEvent.RELAY_OPENED) == []
+        else:
+            assert rig.closes() == []
+            assert rig.recorded(AuditEvent.RELAY_OPENED) == [
+                {"fault": "close_failed", "reason": "interlock condition 5 failed"}
+            ]
+
+    _run(scenario())
+
+
+@pytest.mark.usefixtures("_ack_deadline_in_host_time")
+@pytest.mark.parametrize("relay_gated", [True, False])
+@pytest.mark.parametrize(
+    ("judged_at_ms", "honoured"), [(68_250, True), (68_350, False)]
+)
+def test_a_press_its_device_clock_puts_exactly_30_000_s_back_is_refused(
+    judged_at_ms: int, honoured: bool, relay_gated: bool
+) -> None:
+    """The device clock alone refuses, at exactly 30.000 s.
+
+    Every earlier tick is first seen 300 ms after it was sent; the tick sent
+    at 38.0 s is seen at 38.05 s. The press, sent after the arm at 38.4 s,
+    says it was stamped 300 ms after that tick, so at 68.35 s it is at least
+    30.000 s old by the device's own account: 29.999999999999996 in floating
+    point. The arm, 29.95 s old, would vouch. Judged 100 ms sooner the press
+    is 29.9 s old by that account and approves.
+    """
+
+    async def scenario() -> None:
+        rig = _LineRig()
+        await rig.start(relay_gated=relay_gated)
+        rig.supervisor.disarm()
+        for second in range(1, 38):
+            await rig.run_to(second * 1000 + 299, drain=True, looks=False)
+            rig.at(second * 1000 + 300)
+            await rig.supervisor.check_watchdog()
+        await rig.run_to(38_049, drain=True, looks=False)
+        rig.at(38_050)
+        await rig.supervisor.check_watchdog()
+        rig.at(38_400)
+        await rig.arm(OTHER, relay_gated=relay_gated)
+        press = rig.port.send(_press_line(38_400, req=OTHER))
+        await rig.run_to(judged_at_ms, drain=False, looks=False)
+
+        await rig.drain_through(press)
+
+        _assert_outcome(rig, OTHER, honoured=honoured, relay_gated=relay_gated)
+
+    _run(scenario())
+
+
+@pytest.mark.usefixtures("_ack_deadline_in_host_time")
+@pytest.mark.parametrize("relay_gated", [True, False])
+@pytest.mark.parametrize(("ahead_ms", "honoured"), [(101, True), (102, False)])
+def test_a_press_t_exactly_past_what_drift_allows_after_a_ping_is_refused(
+    ahead_ms: int, honoured: bool, relay_gated: bool
+) -> None:
+    """A ping at 17.0 s, then the tick, then a press read 100 ms later.
+
+    Between the ping's write and the press the host had 100 ms, so with 1%
+    drift and a millisecond for `millis()` the device may have counted 102 ms
+    from the tick, not more: a press stamped 102 ms after it is a `t` the
+    tick rules out. (17.1 - 17.0) * 1000 * 1.01 is 101.00000000000144 in
+    floating point, which let it through. One stamped 101 ms after approves.
+    """
+    ping_ms = 17_000
+
+    async def scenario() -> None:
+        rig = _LineRig()
+        await rig.start(relay_gated=relay_gated)
+        await rig.run_to(ping_ms - 600, drain=True)
+        await rig.run_to(ping_ms - 1, drain=False, looks=False)
+        await rig.run_to(ping_ms, drain=True)
+        assert rig.ping_times()[-1] == ping_ms
+        rig.at(ping_ms + 100)
+        rig.port.send(_press_line(100 + ping_ms + ahead_ms))
+
+        await rig.drain_rest()
+
+        _assert_outcome(rig, RID, honoured=honoured, relay_gated=relay_gated)
+
+    _run(scenario())
+
+
+@pytest.mark.usefixtures("_ack_deadline_in_host_time")
+@pytest.mark.parametrize("relay_gated", [True, False])
+@pytest.mark.parametrize(
+    ("judged_after_ms", "honoured"), [(28_000, True), (30_000, False)]
+)
+def test_a_burst_of_140_late_acks_in_one_read_leaves_no_frame_owed(
+    judged_after_ms: int, honoured: bool, relay_gated: bool
+) -> None:
+    """The line lags 70 s, then the adapter delivers its whole buffer at once.
+
+    Every ping of the lag missed its deadline and stays owed until its own
+    ack lands. Then at least 140 of those acks arrive in one read, before the
+    Supervisor next settles. Keeping only the newest 64 ack ids dropped the
+    rest, so their pings stayed owed for good and a watched press 28.0 s old
+    on the healthy link that followed was refused until a restart. Every ack
+    is settled: the next request's ping vouches for a press 28.0 s old, and
+    one 30.0 s old is refused.
+    """
+
+    async def scenario() -> None:
+        rig = _LineRig()
+        await rig.start(relay_gated=relay_gated)
+        await _lag_line_port(rig, 70_000)
+        await rig.run_to(rig.now_ms + 70_000, drain=True)
+
+        assert rig.port.flush() >= 140
+        rig.port.latency_ms = 0
+        await rig.run_to(rig.now_ms + 50, drain=True)
+        rig.supervisor.disarm()
+        await rig.run_to(rig.now_ms + 3_000, drain=True)
+        await rig.arm(OTHER, relay_gated=relay_gated)
+        ping_ms = await rig.run_to_ping(rig.now_ms + _PRESS_AT_MS)
+        await rig.run_to(ping_ms + 490, drain=True)
+        press = rig.press_now()
+        await rig.run_to(rig.now_ms + judged_after_ms, drain=False)
+
+        await rig.drain_through(press)
+
+        _assert_outcome(rig, OTHER, honoured=honoured, relay_gated=relay_gated)
+        assert rig.released == []
+
+    _run(scenario())
+
+
+async def _lose_led_acks(rig: _LineRig, lost: int) -> int:
+    """Lose `lost` LED acks back to back; return when the last timed out."""
+    for _ in range(lost):
+        with pytest.raises(AckTimeout):
+            await rig.send_led(lost=True)
+    return max(rig.now_ms, rig.port.now_ms)
+
+
+@pytest.mark.usefixtures("_ack_deadline_in_host_time")
+@pytest.mark.parametrize("lost", [2, 4, 6])
+def test_pings_with_frames_owed_take_at_most_half_the_command_rate(lost: int) -> None:
+    """Frames owed for good bring pings closer together, never past half the rate.
+
+    Lost acks a second after the arm leave `lost` frames owed for good. Pings
+    then come at least 250 ms apart, so no more than four go out in any
+    second, and one is only written while it leaves at least five of the ten
+    per-second slots free. Rounds of up to four pings every 500 ms took eight.
+    """
+
+    async def scenario() -> None:
+        rig = _LineRig()
+        await rig.start(relay_gated=True)
+        await rig.run_to(1_000, drain=True)
+        fault_ms = await _lose_led_acks(rig, lost)
+        await rig.run_to(fault_ms + 10_000, drain=True)
+
+        pings = [ms for ms in rig.ping_times() if ms >= fault_ms + 1_000]
+        writes = [ms for ms, _ in rig.port.writes]
+        assert len(pings) >= 20
+        assert min(later - ms for ms, later in pairwise(pings)) >= 250
+        for ms in pings:
+            assert sum(1 for at in writes if ms - 1_000 < at <= ms) <= 5
+
+    _run(scenario())
+
+
+@pytest.mark.usefixtures("_ack_deadline_in_host_time")
+def test_each_turn_of_the_loop_writes_at_most_one_ping() -> None:
+    """A ping can hold its caller for a whole ack deadline, so one per turn.
+
+    Four frames owed for good used to make every turn a round of four pings
+    written one after another, holding the watchdog or the line reader for
+    up to four deadlines.
+    """
+
+    async def scenario() -> None:
+        rig = _LineRig()
+        await rig.start(relay_gated=True)
+        await rig.run_to(1_000, drain=True)
+        fault_ms = await _lose_led_acks(rig, 4)
+        per_turn: list[int] = []
+        check_watchdog = rig.supervisor.check_watchdog
+        feed_line = rig.supervisor.feed_line
+
+        async def counted_check() -> None:
+            before = len(rig.pings())
+            await check_watchdog()
+            per_turn.append(len(rig.pings()) - before)
+
+        async def counted_feed(line: bytes) -> None:
+            before = len(rig.pings())
+            await feed_line(line)
+            per_turn.append(len(rig.pings()) - before)
+
+        rig.supervisor.check_watchdog = counted_check  # type: ignore[method-assign]
+        rig.supervisor.feed_line = counted_feed  # type: ignore[method-assign]
+        await rig.run_to(fault_ms + 5_000, drain=True)
+
+        assert max(per_turn) == 1
+        assert sum(per_turn) >= 10
+
+    _run(scenario())
+
+
+@pytest.mark.usefixtures("_ack_deadline_in_host_time")
+@pytest.mark.parametrize("lost", [3, 6])
+def test_a_drive_arm_s_five_frames_never_wait_behind_pings(lost: int) -> None:
+    """A re-drive sends LCD, LED, flag, tone and arm while pings run fast.
+
+    With frames owed for good, pings come faster, but every one leaves five
+    per-second slots free, so the re-drive's frames all go out in the
+    millisecond they are sent. Eight pings a second left room for two.
+    """
+
+    async def scenario() -> None:
+        rig = _LineRig()
+        await rig.start(relay_gated=True)
+        await rig.run_to(1_000, drain=True)
+        fault_ms = await _lose_led_acks(rig, lost)
+        ping_ms = await rig.run_to_ping(fault_ms + 3_000)
+        written = len(rig.port.writes)
+        ids = IdAllocator(start=30_000)
+
+        await rig.supervisor.send(LcdCommand(id=ids.next(), l1="ls", l2="again"))
+        await rig.supervisor.send(LedCommand(id=ids.next(), state=LedState.AMBER))
+        await rig.supervisor.send(FlagCommand(id=ids.next(), up=True))
+        await rig.supervisor.send(
+            ToneCommand(id=ids.next(), pattern=TonePattern.ALERT, n=1)
+        )
+        await rig.supervisor.send(ArmCommand(id=ids.next(), req=RID))
+
+        sent = rig.port.writes[written:]
+        assert [payload["cmd"] for _, payload in sent] == [
+            "lcd",
+            "led",
+            "flag",
+            "tone",
+            "arm",
+        ]
+        assert {ms for ms, _ in sent} == {ping_ms}
+
+    _run(scenario())
+
+
+@pytest.mark.usefixtures("_ack_deadline_in_host_time")
+def test_pings_that_miss_their_deadline_come_no_faster_than_every_500_ms() -> None:
+    """On a lagging line every ping times out and stays owed until its ack lands.
+
+    A ping whose ack is late cannot vouch, so pinging faster could not help,
+    and each one holds its caller for a whole deadline. Pings stay 500 ms
+    apart however many are owed.
+    """
+
+    async def scenario() -> None:
+        rig = _LineRig()
+        await rig.start(relay_gated=True)
+        await _lag_line_port(rig, 2_000)
+        lag_ms = rig.now_ms
+        await rig.run_to(lag_ms + 10_000, drain=True)
+
+        pings = [ms for ms in rig.ping_times() if ms >= lag_ms]
+        assert len(pings) >= 15
+        assert min(later - ms for ms, later in pairwise(pings)) >= 500
+        assert not any(ping in rig.port.answered for ping in rig.pings()[-15:])
 
     _run(scenario())
