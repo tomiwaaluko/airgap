@@ -10,8 +10,10 @@ human presses a physical button.
 The approval **input** is out-of-band: a physical button with no software path by
 which an agent can press it. What that buys depends on the mode — see below.
 
-> **Status:** design complete, implementation not started.
-> Contracts are frozen; work is tracked in [`docs/tickets/tickets.yaml`](docs/tickets/tickets.yaml).
+> **Status:** the software is built and tested; the hardware bring-up (AIR-5) has
+> not been done. Every result so far comes from software: a mock serial transport,
+> scripted device frames, and the test suite. Nothing here has been verified on a
+> physical Arduino.
 
 ---
 
@@ -77,13 +79,28 @@ Two properties do the real work:
 
 ---
 
+## Running it
+
+Follow [`docs/DEMO.md`](docs/DEMO.md) from a cold machine. It needs Python 3.14,
+[uv](https://docs.astral.sh/uv/) and PostgreSQL 17. `scripts/preflight.py` is
+expected to exit non-zero until AIR-5 is done.
+
+## History
+
+| Pull request | What landed |
+|---|---|
+| [#26](https://github.com/tomiwaaluko/airgap/pull/26) | The demo stack and safety remediation. Its description lists the stacked #10 to #25, which are closed because they landed through it |
+| [#27](https://github.com/tomiwaaluko/airgap/pull/27) | Recovery after a lost serial acknowledgement |
+| [#28](https://github.com/tomiwaaluko/airgap/pull/28) | Held design questions: proposal and safety fixes |
+| [#29](https://github.com/tomiwaaluko/airgap/pull/29) | The approved contract edits and the code for them |
+
 ## Documentation
 
 | Document | What it covers |
 |---|---|
 | [`docs/DESIGN.md`](docs/DESIGN.md) | **Start here.** Problem, threat model, design decisions with rejected alternatives, flows, failure analysis, NFRs |
 | [`docs/spec/`](docs/spec/) | Frozen contracts: serial protocol, supervisor interlock, broker/MCP API, firmware pin map, data model |
-| [`docs/tickets/tickets.yaml`](docs/tickets/tickets.yaml) | 15-ticket implementation DAG |
+| [`docs/tickets/tickets.yaml`](docs/tickets/tickets.yaml) | 18-ticket implementation DAG |
 | [`AGENTS.md`](AGENTS.md) | Cold-start context for implementing agents |
 | [`spikes/`](spikes/) | De-risking experiments and their recorded results |
 
@@ -99,7 +116,8 @@ Recorded run and caveats: [`spikes/01-blocking-tool-call/`](spikes/01-blocking-t
 ## Hardware
 
 Built on an Arduino UNO Rev3 from the Arduino Student Kit. Beyond the kit: a 5V
-relay module (~$4), a 16×2 I²C LCD (~$6), and something to switch (~$8).
+relay module (~$4, active HIGH), female-to-male jumpers, a separate 5V supply for
+the servo, something to switch (~$8), and optionally a 16×2 I²C LCD (~$6).
 
 Pin map and the AVR timer reasoning behind it: [`docs/spec/04-firmware.md`](docs/spec/04-firmware.md).
 
