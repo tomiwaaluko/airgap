@@ -123,4 +123,4 @@ Pin map and the AVR timer reasoning behind it: [`docs/spec/04-firmware.md`](docs
 
 ## License
 
-MIT
+[MIT](LICENSE)
